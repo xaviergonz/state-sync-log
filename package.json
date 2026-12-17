@@ -4,15 +4,21 @@
   "version": "1.0.0",
   "license": "MIT",
   "scripts": {
+    "build": "turbo run build",
     "lib:build": "turbo run state-sync-log#build",
     "lib:build-docs": "turbo run state-sync-log#build-docs",
     "lib:test": "turbo run state-sync-log#test",
     "lib:test:ci": "turbo run state-sync-log#test:ci",
-    "lint": "biome lint"
+    "lib:fuzz": "pnpm --filter state-sync-log fuzz",
+    "lint": "biome lint",
+    "check": "biome check",
+    "typecheck": "pnpm -r --if-present quick-build && pnpm -r --if-present quick-build-tests && pnpm -r --if-present typecheck",
+    "test": "pnpm -r test",
+    "example:server": "pnpm --filter websocket-example server",
+    "example:dev": "pnpm --filter websocket-example dev"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.8",
-    "globals": "^16.5.0",
     "turbo": "^2.7.0",
     "typescript": "^5.9.3",
     "vite": "^7.2.6",

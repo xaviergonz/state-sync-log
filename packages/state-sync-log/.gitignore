@@ -9,3 +9,4 @@
 /.swc
 /api-docs/
 /logo.png
+/.fuzz-runs/

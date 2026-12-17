@@ -1,4 +1,4 @@
-import path from "path"
+import path from "node:path"
 import { defineConfig } from "vite"
 import dts from "vite-plugin-dts"
 
@@ -6,25 +6,24 @@ const resolvePath = (str: string) => path.resolve(__dirname, str)
 
 export default defineConfig({
   build: {
-    target: "node10",
+    target: "es2022",
     lib: {
-      entry: resolvePath("./src/index.ts"),
-      name: "state-sync-log",
+      entry: {
+        index: resolvePath("./src/index.ts"),
+        protocol: resolvePath("./src/protocol.ts"),
+        indexeddb: resolvePath("./src/indexeddb.ts"),
+        websocket: resolvePath("./src/websocket.ts"),
+        sqlite: resolvePath("./src/sqlite.ts"),
+        undo: resolvePath("./src/undo.ts"),
+        ephemeral: resolvePath("./src/ephemeral.ts"),
+      },
+      formats: ["es", "cjs"],
+      fileName: (format, entryName) => `${entryName}.${format === "es" ? "mjs" : "cjs"}`,
     },
-    sourcemap: "inline",
+    sourcemap: true,
     minify: false,
-
     rollupOptions: {
-      output: [
-        {
-          format: "esm",
-          entryFileNames: "state-sync-log.esm.mjs",
-        },
-        {
-          name: "state-sync-log",
-          format: "umd",
-        },
-      ],
+      external: ["nanoid", /^node:/],
     },
   },
   plugins: [

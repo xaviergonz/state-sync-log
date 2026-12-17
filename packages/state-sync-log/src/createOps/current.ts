@@ -3,17 +3,8 @@
  * Adapted from mutative - simplified for plain objects/arrays only.
  */
 
-import type { Draft } from "./interface"
-import {
-  forEach,
-  get,
-  getProxyDraft,
-  isDraft,
-  isDraftable,
-  isEqual,
-  set,
-  shallowCopy,
-} from "./utils"
+import type { StateSyncLogDraft } from "./interface"
+import { forEach, get, getProxyDraft, isDraft, isDraftable, set, shallowCopy } from "./utils"
 
 /**
  * Get current state from a value (handles nested drafts)
@@ -50,7 +41,7 @@ function getCurrent<T>(target: T): T {
 
   // Recursively process children
   forEach(currentValue as object, (key, value) => {
-    if (proxyDraft && isEqual(get(proxyDraft.original as object, key), value)) {
+    if (proxyDraft && Object.is(get(proxyDraft.original as object, key), value)) {
       return
     }
     const newValue = getCurrent(value)
@@ -76,10 +67,10 @@ function getCurrent<T>(target: T): T {
  * });
  * ```
  */
-export function current<T extends object>(target: Draft<T>): T
-export function current<T extends object>(target: T | Draft<T>): T {
+export function current<T extends object>(target: StateSyncLogDraft<T>): T
+export function current<T extends object>(target: T | StateSyncLogDraft<T>): T {
   if (!isDraft(target)) {
-    throw new Error(`current() is only used for Draft, parameter: ${target}`)
+    throw new TypeError(`current() is only used for StateSyncLogDraft, parameter: ${target}`)
   }
   return getCurrent(target) as T
 }

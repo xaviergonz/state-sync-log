@@ -3,91 +3,85 @@
  * Uses eager op logging - ops are pushed immediately when mutations happen.
  */
 
-import type { JSONValue } from "../json"
-import { deepClone, deepEqual } from "../utils"
+import type { StateSyncLogJSONValue } from "../contracts/json"
+import { deepEqual } from "../utils/deep"
+import { deepClone } from "./clone"
+import { decAliasCount } from "./draft"
 import { pushOp } from "./pushOp"
-import { ensureShallowCopy, getPathOrThrow, getProxyDraft, markChanged } from "./utils"
+import { ensureShallowCopy, getProxyDraft, latest, markChanged } from "./utils"
 
-/**
- * Add a value to an array if it doesn't already exist (set semantics).
- * Generates an `addToSet` operation.
- *
- * @example
- * ```ts
- * createOps(state, (draft) => {
- *   addToSet(draft.tags, 'newTag'); // Only adds if not present
- * });
- * ```
- */
-export function addToSet<T extends JSONValue>(draft: T[], value: T): void {
-  const proxyDraft = getProxyDraft(draft)
-  if (!proxyDraft) {
-    throw new Error(`addToSet() can only be used on draft arrays`)
-  }
-
-  // Mark as changed
-  ensureShallowCopy(proxyDraft)
-  markChanged(proxyDraft)
-
-  // Check if value already exists
-  const arr = proxyDraft.copy as T[]
-  if (arr.some((item) => item === value || deepEqual(item, value))) {
-    // Value already exists - no op needed
-    return
-  }
-
-  // Add the value
-  arr.push(value)
-
-  // Eager op logging
-  pushOp(proxyDraft, {
-    kind: "addToSet",
-    path: getPathOrThrow(proxyDraft),
-    value: deepClone(value) as JSONValue,
-  })
+/** What `setList` returns: a list of the draft handled as a set. */
+export type StateSyncLogSetList<T> = {
+  /** Whether an equal value is in the list. */
+  has(value: T): boolean
+  /** Adds each value unless an equal one is there. Returns whether any was added. */
+  add(...values: T[]): boolean
+  /** Removes every item equal to any of the values. Returns whether there was any. */
+  remove(...values: T[]): boolean
 }
 
 /**
- * Remove a value from an array (set semantics).
- * Generates a `deleteFromSet` operation.
+ * Inside a recipe: handles a list as a set (`setList(draft.tags)`), so that the operations say
+ * "this value is in the list" or "is not" instead of naming positions. Applied later, on a list
+ * that others have changed, adding a value that is already there and removing one that is gone
+ * do nothing instead of duplicating or failing. Values are compared by content.
  *
  * @example
  * ```ts
- * createOps(state, (draft) => {
- *   deleteFromSet(draft.tags, 'oldTag'); // Removes all matching items
- * });
+ * update(() => {
+ *   const tags = setList(draft(doc).tags)
+ *   tags.add("urgent") // an `addToSet` operation
+ *   tags.remove("old") // a `deleteFromSet` operation
+ * })
  * ```
  */
-export function deleteFromSet<T extends JSONValue>(draft: T[], value: T): void {
-  const proxyDraft = getProxyDraft(draft)
-  if (!proxyDraft) {
-    throw new Error(`deleteFromSet() can only be used on draft arrays`)
+export function setList<T extends StateSyncLogJSONValue>(draft: T[]): StateSyncLogSetList<T> {
+  const found = getProxyDraft(draft)
+  if (!found || !Array.isArray(draft)) {
+    throw new TypeError("setList() can only be used on draft arrays")
+  }
+  const proxyDraft = found
+  const equals = (value: T) => (item: T) => item === value || deepEqual(item, value)
+
+  const has = (value: T) => (latest(proxyDraft) as T[]).some(equals(value))
+  /** One operation per value, so that each one is decided by itself when the log orders it. */
+  const each = (values: T[], one: (value: T) => boolean) => {
+    let changed = false
+    for (const value of values) changed = one(value) || changed
+    return changed
   }
 
-  // Mark as changed
-  ensureShallowCopy(proxyDraft)
-  markChanged(proxyDraft)
-
-  // Check if value exists
-  const arr = proxyDraft.copy as T[]
-  const hasValue = arr.some((item) => item === value || deepEqual(item, value))
-
-  if (!hasValue) {
-    // Value doesn't exist - no op needed
-    return
+  return {
+    has,
+    add: (...values) => each(values, add),
+    remove: (...values) => each(values, remove),
   }
 
-  // Remove all matching items (by value equality)
-  for (let i = arr.length - 1; i >= 0; i--) {
-    if (arr[i] === value || deepEqual(arr[i], value)) {
-      arr.splice(i, 1)
+  function add(value: T): boolean {
+    if (has(value)) return false
+    pushOp(proxyDraft, { kind: "addToSet", value: deepClone(value) as StateSyncLogJSONValue })
+    ensureShallowCopy(proxyDraft)
+    markChanged(proxyDraft)
+    ;(proxyDraft.copy as T[]).push(deepClone(value))
+    return true
+  }
+
+  function remove(value: T): boolean {
+    if (!has(value)) return false
+    pushOp(proxyDraft, {
+      kind: "deleteFromSet",
+      value: deepClone(value) as StateSyncLogJSONValue,
+    })
+    ensureShallowCopy(proxyDraft)
+    markChanged(proxyDraft)
+    const items = proxyDraft.copy as T[]
+    const isEqual = equals(value)
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (isEqual(items[i])) {
+        decAliasCount(items[i])
+        items.splice(i, 1)
+      }
     }
+    return true
   }
-
-  // Eager op logging
-  pushOp(proxyDraft, {
-    kind: "deleteFromSet",
-    path: getPathOrThrow(proxyDraft),
-    value: deepClone(value) as JSONValue,
-  })
 }

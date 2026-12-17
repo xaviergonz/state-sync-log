@@ -3,10 +3,13 @@
  * Removed tests using Map/Set features (not supported)
  */
 
-import { createOps, Draft, isDraft, original } from "../../src/createOps"
+import { createOps } from "../../src/createOps/createOps"
+import type { StateSyncLogDraft } from "../../src/createOps/interface"
+import { original } from "../../src/createOps/original"
+import { isDraft } from "../../src/createOps/utils"
 
 // Helper to adapt mutative's `create` API to our `createOps` API
-function create<T extends object>(data: T, fn: (draft: Draft<T>) => void): T {
+function create<T extends object>(data: T, fn: (draft: StateSyncLogDraft<T>) => void): T {
   const { nextState } = createOps(data, fn)
   return nextState
 }
@@ -29,22 +32,21 @@ describe("original", () => {
         expect(original(draft.arr[0])).toEqual({ foo: "bar" })
         expect(() => original(draft.arr[0].bar!)).toThrow()
 
-        // New props - not drafts
+        // New props are drafts too: their original is what was assigned
         draft.arr[0].bar = { foobar: "str" }
         draft.arr[0].bar.foobar = "baz"
-        expect(isDraft(draft.arr[0].bar)).toBe(false)
-        expect(() => original(draft.arr[0].bar)).toThrow()
+        expect(isDraft(draft.arr[0].bar)).toBe(true)
+        expect(original(draft.arr[0].bar)).toEqual({ foobar: "str" })
 
         // Object
         draft.obj.foo = "baz"
         expect(isDraft(draft.obj)).toBe(true)
         expect(original(draft.obj)).toEqual({ foo: "bar" })
 
-        // New props - not drafts
         draft.obj.bar = { foobar: "str" }
         draft.obj.bar!.foobar = "baz"
-        expect(isDraft(draft.obj.bar)).toBe(false)
-        expect(() => original(draft.obj.bar)).toThrow()
+        expect(isDraft(draft.obj.bar)).toBe(true)
+        expect(original(draft.obj.bar)).toEqual({ foobar: "str" })
       }
     )
   })

@@ -19,6 +19,17 @@ jobs:
       - run: pnpm install
       - run: pnpm lib:build
 
+  checks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+
+      - run: pnpm install
+      - run: pnpm typecheck
+      - run: pnpm lint
+
   lib-test:
     name: lib-test
     runs-on: ubuntu-latest

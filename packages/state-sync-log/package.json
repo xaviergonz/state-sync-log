@@ -1,7 +1,7 @@
 {
   "name": "state-sync-log",
   "version": "0.10.0",
-  "description": "Validated Replicated State Machine built on a custom lightweight CRDT. Combine CRDT offline capabilities with strict business logic validation, state reconciliation, and audit trails.",
+  "description": "Server-ordered, validated state sync. Optimistic offline edits, arbitrary deterministic validation and a server that never interprets your data.",
   "keywords": [
     "state-sync",
     "collaboration",
@@ -24,28 +24,56 @@
     "url": "https://github.com/xaviergonz/state-sync-log/issues"
   },
   "license": "MIT",
-  "author": "Javier González Garcés",
+  "author": "Javier Gonzalez Garces",
   "source": "./src/index.ts",
   "exports": {
     "./package.json": "./package.json",
     ".": {
       "types": "./dist/types/index.d.ts",
-      "script": "./dist/state-sync-log.umd.js",
-      "import": "./dist/state-sync-log.esm.mjs",
-      "require": "./dist/state-sync-log.umd.js",
-      "default": "./dist/state-sync-log.esm.mjs"
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs",
+      "default": "./dist/index.mjs"
+    },
+    "./protocol": {
+      "types": "./dist/types/protocol.d.ts",
+      "import": "./dist/protocol.mjs",
+      "require": "./dist/protocol.cjs",
+      "default": "./dist/protocol.mjs"
+    },
+    "./indexeddb": {
+      "types": "./dist/types/indexeddb.d.ts",
+      "import": "./dist/indexeddb.mjs",
+      "require": "./dist/indexeddb.cjs",
+      "default": "./dist/indexeddb.mjs"
+    },
+    "./websocket": {
+      "types": "./dist/types/websocket.d.ts",
+      "import": "./dist/websocket.mjs",
+      "require": "./dist/websocket.cjs",
+      "default": "./dist/websocket.mjs"
+    },
+    "./sqlite": {
+      "types": "./dist/types/sqlite.d.ts",
+      "import": "./dist/sqlite.mjs",
+      "require": "./dist/sqlite.cjs",
+      "default": "./dist/sqlite.mjs"
+    },
+    "./undo": {
+      "types": "./dist/types/undo.d.ts",
+      "import": "./dist/undo.mjs",
+      "require": "./dist/undo.cjs",
+      "default": "./dist/undo.mjs"
+    },
+    "./ephemeral": {
+      "types": "./dist/types/ephemeral.d.ts",
+      "import": "./dist/ephemeral.mjs",
+      "require": "./dist/ephemeral.cjs",
+      "default": "./dist/ephemeral.mjs"
     }
   },
-  "esmodule": "./dist/state-sync-log.esm.js",
-  "module": "./dist/state-sync-log.esm.js",
-  "jsnext:main": "./dist/state-sync-log.esm.js",
-  "react-native": "./dist/state-sync-log.umd.js",
-  "umd:main": "./dist/state-sync-log.umd.js",
-  "unpkg": "./dist/state-sync-log.umd.js",
-  "jsdelivr": "./dist/state-sync-log.umd.js",
-  "main": "./dist/state-sync-log.umd.js",
+  "module": "./dist/index.mjs",
+  "main": "./dist/index.cjs",
   "types": "./dist/types/index.d.ts",
-  "typings": "./dist/types/index.d.ts",
   "sideEffects": false,
   "files": [
     "src",
@@ -58,31 +86,25 @@
     "quick-build": "tsc",
     "quick-build-tests": "tsc -p test",
     "copy-root-files": "shx cp ../../README.md . && shx cp ../../LICENSE . && shx cp ../../CHANGELOG.md .",
-    "build": "pnpm quick-build && pnpm copy-root-files && shx rm -rf dist && vite build && shx cp dist/state-sync-log.esm.mjs dist/state-sync-log.esm.js",
+    "build": "pnpm quick-build && pnpm copy-root-files && shx rm -rf dist && vite build",
     "test": "vitest run",
-    "test:ci": "vitest run --coverage --exclude **/fuzzySync.test.ts",
-    "test:fuzzy-loop": "./run_fuzzy_1000.sh",
-    "build-docs": "shx rm -rf api-docs && typedoc --options ./typedocconfig.js src/index.ts"
+    "test:ci": "vitest run --coverage",
+    "fuzz": "vitest run test/fuzz",
+    "build-docs": "shx rm -rf api-docs && typedoc --options ./typedocconfig.js src/index.ts src/protocol.ts src/indexeddb.ts src/websocket.ts src/sqlite.ts src/undo.ts src/ephemeral.ts"
   },
   "devDependencies": {
     "@types/node": "^25.0.3",
-    "@types/rfdc": "^1.2.0",
     "@vitest/coverage-v8": "^4.0.15",
+    "fake-indexeddb": "^6.2.8",
     "shx": "^0.4.0",
-    "ts-node": "^10.9.2",
     "typedoc": "^0.28.15",
     "typescript": "^5.9.3",
     "vite": "^7.2.6",
-    "vite-plugin-dts": "^4.5.4"
-  },
-  "peerDependencies": {
+    "vite-plugin-dts": "^4.5.4",
     "vitest": "^4.0.15"
   },
   "dependencies": {
-    "fast-deep-equal": "^3.1.3",
-    "nanoid": "^5.1.6",
-    "rfdc": "^1.4.1",
-    "tslib": "^2.8.1"
+    "nanoid": "^5.1.6"
   },
   "directories": {
     "test": "test"

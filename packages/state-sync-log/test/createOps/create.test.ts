@@ -5,11 +5,21 @@
  * - Removed tests for features we don't support (mark, strict, autoFreeze, rawReturn)
  */
 
-import { createOps, Draft, isDraft } from "../../src/createOps"
+import { createOps } from "../../src/createOps/createOps"
+import type { StateSyncLogDraft } from "../../src/createOps/interface"
+import { isDraft } from "../../src/createOps/utils"
+import { applyOps } from "../../src/ops/applyOps"
 
-// Helper to adapt mutative's `create` API to our `createOps` API
-function create<T extends object>(data: T, fn: (draft: Draft<T>) => void): T {
-  const { nextState } = createOps(data, fn)
+/**
+ * Mutative's `create` over `createOps`: the next state, after checking that the ops it gives take
+ * the state there too.
+ */
+function create<T extends object>(
+  data: T,
+  fn: (draft: StateSyncLogDraft<T>) => void | undefined
+): T {
+  const { nextState, ops } = createOps(data, fn)
+  expect(applyOps(JSON.parse(JSON.stringify(data)), ops)).toEqual(nextState)
   return nextState
 }
 
@@ -79,7 +89,8 @@ describe("base", () => {
 
     const state = create(data, (draft) => {
       draft.foo.bar = { baz: "new baz" }
-      expect(isDraft(draft.foo.bar)).toBeFalsy()
+      // read back, what was assigned is a draft: editing it is recorded
+      expect(isDraft(draft.foo.bar)).toBeTruthy()
     })
     expect(state).toEqual({ foo: { bar: { baz: "new baz" } }, foobar: {} })
   })
@@ -236,7 +247,7 @@ describe("base", () => {
   test("array with fill", () => {
     const data = {
       bar: {},
-      list: new Array(3),
+      list: [0, 0, 0],
     }
 
     const state = create(data, (draft) => {
@@ -318,9 +329,6 @@ describe("base", () => {
       draft.list.copyWithin(-3, -3)
     })
     expect(state).toEqual({ bar: {}, list: [1, 2, 3, 4, 5] })
-    // Note: With eager op logging, calling copyWithin always generates an op
-    // even if the result is the same, so we can't guarantee structural sharing
-    expect(state).not.toBe(data) // Changed from toBe to not.toBe due to eager logging
   })
 })
 
@@ -357,7 +365,9 @@ describe("no updates", () => {
       draft.a = a
     })
 
-    expect(state).toBe(data)
+    // an assignment is always an operation, and the state keeps a copy of what was assigned
+    expect(state).toEqual(data)
+    expect(state.s).toBe(data.s)
   })
 
   test("object delete", () => {
@@ -621,7 +631,8 @@ describe("special cases", () => {
       draft.baz = undefined
     })
 
-    expect(state).toEqual({ foo: "bar", baz: undefined })
-    expect("baz" in state).toBe(true)
+    // JSON has no undefined: the property is not there, and nothing changed
+    expect(state).toBe(data)
+    expect("baz" in state).toBe(false)
   })
 })

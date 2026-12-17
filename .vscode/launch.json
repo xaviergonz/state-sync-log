@@ -7,9 +7,9 @@
     {
       "type": "node",
       "request": "launch",
-      "name": "state-sync-log - Jest debug current file",
-      "program": "${workspaceFolder}/packages/state-sync-log/node_modules/jest/bin/jest.js",
-      "args": ["--verbose", "-i", "--no-cache", "--testPathPattern", "${fileBasename}"],
+      "name": "state-sync-log - Vitest debug current file",
+      "program": "${workspaceFolder}/packages/state-sync-log/node_modules/vitest/vitest.mjs",
+      "args": ["run", "${file}"],
       "console": "integratedTerminal",
       "internalConsoleOptions": "neverOpen",
       "skipFiles": ["**/node_modules/**", "<node_internals>/**"],

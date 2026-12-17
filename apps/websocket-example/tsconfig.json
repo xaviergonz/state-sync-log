@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "types": ["node"],
+    "paths": {
+      "state-sync-log": ["../../packages/state-sync-log/src/index.ts"],
+      "state-sync-log/*": ["../../packages/state-sync-log/src/*.ts"]
+    }
+  },
+  "include": ["src", "test", "vite.config.ts"]
+}

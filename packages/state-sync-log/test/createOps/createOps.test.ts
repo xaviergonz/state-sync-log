@@ -4,17 +4,27 @@
  */
 
 import { describe, expect, test } from "vitest"
-import {
-  addToSet,
-  createOps,
-  current,
-  deleteFromSet,
-  isDraft,
-  isDraftable,
-  original,
-} from "../../src/createOps"
-import { getProxyDraft } from "../../src/createOps/utils"
-import { applyOps } from "../../src/operations"
+import { createOps } from "../../src/createOps/createOps"
+import { current } from "../../src/createOps/current"
+import { keyedList } from "../../src/createOps/keyedList"
+import { original } from "../../src/createOps/original"
+import { reconcile } from "../../src/createOps/reconcileDraft"
+import { setList } from "../../src/createOps/setHelpers"
+import { isDraft, isDraftable } from "../../src/createOps/utils"
+import { expectUnchanged } from "../../src/createOps/valueHelpers"
+import { applyOps } from "../../src/ops/applyOps"
+import type { StateSyncLogOp } from "../../src/ops/ops"
+
+/** Applies ops and leaves the result in `target` itself. */
+function applyOpsInPlace(ops: readonly StateSyncLogOp[], target: any): void {
+  const next: any = applyOps(target, ops)
+  if (Array.isArray(target)) {
+    target.splice(0, target.length, ...next)
+  } else {
+    for (const key of Object.keys(target)) delete target[key]
+    Object.assign(target, next)
+  }
+}
 
 describe("createOps - ops generation", () => {
   test("object set generates set op", () => {
@@ -52,7 +62,7 @@ describe("createOps - ops generation", () => {
     })
 
     expect(ops).toEqual([
-      { kind: "splice", path: ["list"], index: 2, deleteCount: 0, inserts: [3, 4] },
+      { kind: "splice", path: ["list"], index: "end", deleteCount: 0, inserts: [3, 4] },
     ])
   })
 
@@ -92,22 +102,22 @@ describe("createOps - ops generation", () => {
     }).toThrow(/sparse/i)
   })
 
-  test("setting array length truncates with set op", () => {
+  test("setting a shorter array length generates a splice op that removes the tail", () => {
     const state = { list: [1, 2, 3, 4] }
     const { ops } = createOps(state, (draft) => {
       draft.list.length = 2
     })
 
-    expect(ops).toEqual([{ kind: "set", path: ["list"], key: "length", value: 2 }])
+    expect(ops).toEqual([{ kind: "splice", path: ["list"], index: 2, deleteCount: 2, inserts: [] }])
   })
 
-  test("setting array length expands with set op", () => {
+  test("setting a longer array length throws: it would leave holes", () => {
     const state = { list: [1, 2] }
-    const { ops } = createOps(state, (draft) => {
-      draft.list.length = 4
-    })
-
-    expect(ops).toEqual([{ kind: "set", path: ["list"], key: "length", value: 4 }])
+    expect(() =>
+      createOps(state, (draft) => {
+        draft.list.length = 4
+      })
+    ).toThrow("Cannot create sparse array")
   })
 
   test("fill generates splice op", () => {
@@ -121,60 +131,63 @@ describe("createOps - ops generation", () => {
     ])
   })
 
-  describe("splice preserves original intent (no normalization)", () => {
-    test("negative start index is preserved", () => {
-      const state = { list: [1, 2, 3, 4, 5] }
-      const { ops } = createOps(state, (draft) => {
-        draft.list.splice(-2, 1) // Remove second-to-last element
+  describe("splice records the index and the count the arguments stand for", () => {
+    const opsOf = (list: number[], recipe: (list: number[]) => void) => {
+      const state = { list }
+      const native = [...list]
+      recipe(native)
+      const { nextState, ops } = createOps(state, (draft) => {
+        recipe(draft.list)
       })
-      // Original intent: start at -2, deleteCount 1
-      expect(ops).toEqual([
-        { kind: "splice", path: ["list"], index: -2, deleteCount: 1, inserts: [] },
+      // what the native method does, and what the ops do when they are applied
+      expect(nextState.list).toEqual(native)
+      expect(applyOps(state, ops)).toEqual({ list: native })
+      return ops
+    }
+
+    test("a negative start counts from the end", () => {
+      expect(opsOf([1, 2, 3, 4, 5], (list) => list.splice(-2, 1))).toEqual([
+        { kind: "splice", path: ["list"], index: 3, deleteCount: 1, inserts: [] },
       ])
     })
 
-    test("out of range start is preserved", () => {
-      const state = { list: [1, 2, 3] }
-      const { ops } = createOps(state, (draft) => {
-        draft.list.splice(100, 1, 4) // Start beyond array length
-      })
-      // Original intent preserved
-      expect(ops).toEqual([
-        { kind: "splice", path: ["list"], index: 100, deleteCount: 1, inserts: [4] },
+    test("a start after the end is the end", () => {
+      expect(opsOf([1, 2, 3], (list) => list.splice(100, 1, 4))).toEqual([
+        { kind: "splice", path: ["list"], index: 3, deleteCount: 0, inserts: [4] },
       ])
     })
 
-    test("negative start beyond array is preserved", () => {
-      const state = { list: [1, 2, 3] }
-      const { ops } = createOps(state, (draft) => {
-        draft.list.splice(-100, 2, 4, 5) // Start way before array
-      })
-      // Original intent preserved
-      expect(ops).toEqual([
-        { kind: "splice", path: ["list"], index: -100, deleteCount: 2, inserts: [4, 5] },
+    test("a negative start before the list is its start", () => {
+      expect(opsOf([1, 2, 3], (list) => list.splice(-100, 2, 4, 5))).toEqual([
+        { kind: "splice", path: ["list"], index: 0, deleteCount: 2, inserts: [4, 5] },
       ])
     })
 
-    test("deleteCount exceeding remaining elements is preserved", () => {
-      const state = { list: [1, 2, 3] }
-      const { ops } = createOps(state, (draft) => {
-        draft.list.splice(1, 100) // Delete more than available
-      })
-      // Original intent preserved
-      expect(ops).toEqual([
-        { kind: "splice", path: ["list"], index: 1, deleteCount: 100, inserts: [] },
+    test("a count above what is left is what is left", () => {
+      expect(opsOf([1, 2, 3], (list) => list.splice(1, 100))).toEqual([
+        { kind: "splice", path: ["list"], index: 1, deleteCount: 2, inserts: [] },
       ])
     })
 
-    test("undefined deleteCount uses array length", () => {
-      const state = { list: [1, 2, 3, 4, 5] }
-      const { ops } = createOps(state, (draft) => {
-        draft.list.splice(2) // No deleteCount means delete to end
-      })
-      // deleteCount defaults to original array length
-      expect(ops).toEqual([
-        { kind: "splice", path: ["list"], index: 2, deleteCount: 5, inserts: [] },
+    test("a count left out is the rest of the list", () => {
+      expect(opsOf([1, 2, 3, 4, 5], (list) => list.splice(2))).toEqual([
+        { kind: "splice", path: ["list"], index: 2, deleteCount: 3, inserts: [] },
       ])
+    })
+
+    test("a count given as undefined, or a negative one, is 0", () => {
+      expect(
+        opsOf([1, 2, 3], (list) => (list.splice as (...args: unknown[]) => void)(0, undefined, 7))
+      ).toEqual([{ kind: "splice", path: ["list"], index: 0, deleteCount: 0, inserts: [7] }])
+      expect(opsOf([1, 2, 3], (list) => list.splice(1, -1, 7))).toEqual([
+        { kind: "splice", path: ["list"], index: 1, deleteCount: 0, inserts: [7] },
+      ])
+    })
+
+    test("a splice that removes and inserts nothing has no op", () => {
+      expect(opsOf([1, 2, 3], (list) => (list.splice as unknown as () => void)())).toEqual([])
+      expect(opsOf([1, 2, 3], (list) => list.splice(1, 0))).toEqual([])
+      expect(opsOf([1, 2, 3], (list) => list.splice(3))).toEqual([])
     })
   })
 
@@ -195,9 +208,8 @@ describe("createOps - ops generation", () => {
       draft.b.c = 20
     })
 
-    // applyOps mutates in place, so clone first
     const cloned = JSON.parse(JSON.stringify(state))
-    applyOps(ops, cloned)
+    applyOpsInPlace(ops, cloned)
     expect(cloned).toEqual(nextState)
   })
 })
@@ -280,11 +292,11 @@ describe("isDraftable()", () => {
   })
 })
 
-describe("addToSet()", () => {
+describe("setList().add()", () => {
   test("adds unique value to array", () => {
     const state = { tags: ["a", "b"] }
     const { nextState } = createOps(state, (draft) => {
-      addToSet(draft.tags, "c")
+      setList(draft.tags).add("c")
     })
 
     expect(nextState.tags).toEqual(["a", "b", "c"])
@@ -293,7 +305,7 @@ describe("addToSet()", () => {
   test("does not add duplicate value", () => {
     const state = { tags: ["a", "b"] }
     const { nextState } = createOps(state, (draft) => {
-      addToSet(draft.tags, "b") // Already exists
+      setList(draft.tags).add("b") // Already exists
     })
 
     expect(nextState.tags).toEqual(["a", "b"])
@@ -302,18 +314,38 @@ describe("addToSet()", () => {
   test("generates addToSet op", () => {
     const state = { tags: ["a"] }
     const { ops } = createOps(state, (draft) => {
-      addToSet(draft.tags, "b")
+      setList(draft.tags).add("b")
     })
 
     expect(ops).toEqual([{ kind: "addToSet", path: ["tags"], value: "b" }])
   })
 })
 
-describe("deleteFromSet()", () => {
+describe("setList() with several values", () => {
+  test("records one operation per value that changes something", () => {
+    const state = { tags: ["a", "b"] }
+    const { nextState, ops } = createOps(state, (draft) => {
+      const tags = setList(draft.tags)
+      expect(tags.add("b", "c", "d")).toBe(true)
+      expect(tags.add("a")).toBe(false)
+      expect(tags.remove("a", "z")).toBe(true)
+      expect(tags.has("a")).toBe(false)
+      expect(tags.has("d")).toBe(true)
+    })
+    expect(nextState.tags).toEqual(["b", "c", "d"])
+    expect(ops).toEqual([
+      { kind: "addToSet", path: ["tags"], value: "c" },
+      { kind: "addToSet", path: ["tags"], value: "d" },
+      { kind: "deleteFromSet", path: ["tags"], value: "a" },
+    ])
+  })
+})
+
+describe("setList().remove()", () => {
   test("removes value from array", () => {
     const state = { tags: ["a", "b", "c"] }
     const { nextState } = createOps(state, (draft) => {
-      deleteFromSet(draft.tags, "b")
+      setList(draft.tags).remove("b")
     })
 
     expect(nextState.tags).toEqual(["a", "c"])
@@ -322,7 +354,7 @@ describe("deleteFromSet()", () => {
   test("handles non-existent value", () => {
     const state = { tags: ["a", "b"] }
     const { nextState } = createOps(state, (draft) => {
-      deleteFromSet(draft.tags, "z") // Doesn't exist
+      setList(draft.tags).remove("z") // Doesn't exist
     })
 
     expect(nextState.tags).toEqual(["a", "b"])
@@ -331,7 +363,7 @@ describe("deleteFromSet()", () => {
   test("generates deleteFromSet op", () => {
     const state = { tags: ["a", "b"] }
     const { ops } = createOps(state, (draft) => {
-      deleteFromSet(draft.tags, "b")
+      setList(draft.tags).remove("b")
     })
 
     expect(ops).toEqual([{ kind: "deleteFromSet", path: ["tags"], value: "b" }])
@@ -366,7 +398,7 @@ describe("createOps - deep cloning of values", () => {
 
     // The splice op should have captured [1, 2, 3], not [1, 2, 3, 999]
     expect(ops).toEqual([
-      { kind: "splice", path: ["items"], index: 0, deleteCount: 0, inserts: [[1, 2, 3]] },
+      { kind: "splice", path: ["items"], index: "end", deleteCount: 0, inserts: [[1, 2, 3]] },
     ])
   })
 
@@ -400,7 +432,7 @@ describe("createOps - deep cloning of values", () => {
 
     // Apply ops to a fresh state
     const target = { data: null as { x: number; y: number } | null }
-    applyOps(ops, target)
+    applyOpsInPlace(ops, target)
 
     // Should have the original values, not mutated ones
     expect(target.data).toEqual({ x: 10, y: 20 })
@@ -434,7 +466,7 @@ describe("createOps - deep cloning of values", () => {
 
     // Apply ops to a fresh copy of the initial state
     const target = [{ a: 1 }, { a: 2 }, { a: 3 }]
-    applyOps(ops, target)
+    applyOpsInPlace(ops, target)
 
     // Both should produce the same result
     // Aliasing is preserved: mutation affects all positions, ops are emitted for all paths
@@ -451,7 +483,7 @@ describe("createOps - deep cloning of values", () => {
 
     // Apply ops to a fresh copy
     const target = [{ a: 1 }]
-    applyOps(ops, target)
+    applyOpsInPlace(ops, target)
 
     // Both positions should have a: 2
     expect(target).toEqual(nextState)
@@ -467,7 +499,7 @@ describe("createOps - deep cloning of values", () => {
 
     // Apply ops
     const target = { items: [[]] as number[][] }
-    applyOps(ops, target)
+    applyOpsInPlace(ops, target)
 
     // Both arrays should have [1]
     expect(target).toEqual(nextState)
@@ -475,120 +507,239 @@ describe("createOps - deep cloning of values", () => {
   })
 })
 
-describe("aliasCount tracking", () => {
-  test("newly created draft starts with aliasCount = 1", () => {
-    const state = { nested: { value: 1 } }
-    createOps(state, (draft) => {
-      const nestedDraft = getProxyDraft(draft.nested)
-      expect(nestedDraft).not.toBeNull()
-      expect(nestedDraft!.aliasCount).toBe(1)
+describe("expectUnchanged()", () => {
+  const state = {
+    tasks: [
+      { id: "a", tags: ["x"] },
+      { id: "b", tags: [] as string[] },
+    ],
+  }
+
+  test("generates an expect op with what the draft holds at that point", () => {
+    const { ops, nextState } = createOps(state, (draft) => {
+      expectUnchanged(() => draft.tasks[1].id)
+      draft.tasks[0].tags.push("y")
+      expectUnchanged(() => draft.tasks[0].tags) // after the push
+      expectUnchanged(() => draft.tasks[0])
+      draft.tasks.splice(1, 1)
+    })
+    expect(ops).toEqual([
+      { kind: "expect", path: ["tasks", 1, "id"], value: "b" },
+      { kind: "splice", path: ["tasks", 0, "tags"], index: "end", deleteCount: 0, inserts: ["y"] },
+      { kind: "expect", path: ["tasks", 0, "tags"], value: ["x", "y"] },
+      { kind: "expect", path: ["tasks", 0], value: { id: "a", tags: ["x", "y"] } },
+      { kind: "splice", path: ["tasks"], index: 1, deleteCount: 1, inserts: [] },
+    ])
+    expect(nextState).toEqual({ tasks: [{ id: "a", tags: ["x", "y"] }] })
+    // the ops apply where the expectation holds, and fail where it does not
+    expect(applyOps(state, ops)).toEqual(nextState)
+    const moved = { tasks: [state.tasks[1], state.tasks[0]] }
+    expect(() => applyOps(moved, ops)).toThrow()
+  })
+
+  test("changes nothing by itself, and refuses what is not a draft or not there", () => {
+    const { ops, nextState } = createOps(state, (draft) => expectUnchanged(() => draft.tasks[0].id))
+    expect(ops.length).toBe(1)
+    expect(nextState).toBe(state)
+    expect(() => expectUnchanged(() => state.tasks[0].id)).toThrow()
+    expect(() =>
+      createOps(state as { tasks: { id: string; other?: string }[] }, (draft) =>
+        expectUnchanged(() => draft.tasks[0].other)
+      )
+    ).toThrow()
+  })
+})
+
+describe("values put into the state by the recipe itself", () => {
+  type Item = { id: string; sub: string[] }
+  const state = {
+    tags: ["z"],
+    list: [
+      { id: "0", sub: [] },
+      { id: "00", sub: [] },
+    ] as Item[],
+    o: { a: { n: 1 } } as Record<string, { n: number; inner?: { n: number } }>,
+  }
+  /** The ops of a recipe take the state to the same place the recipe did. */
+  const check = (recipe: (draft: typeof state) => void) => {
+    const { nextState, ops } = createOps(state, recipe)
+    expect(applyOps(state, ops)).toEqual(nextState)
+    return { nextState, ops }
+  }
+
+  test("a list assigned in the recipe is edited as any other, also with setList", () => {
+    const { nextState, ops } = check((draft) => {
+      draft.tags = []
+      draft.tags.push("a")
+      setList(draft.tags).add("b", "a")
+    })
+    expect(nextState.tags).toEqual(["a", "b"])
+    expect(ops).toEqual([
+      { kind: "set", path: [], key: "tags", value: [] },
+      { kind: "splice", path: ["tags"], index: "end", deleteCount: 0, inserts: ["a"] },
+      { kind: "addToSet", path: ["tags"], value: "b" },
+    ])
+  })
+
+  test("an item inserted in the recipe is edited through the draft, also with keyedList", () => {
+    const item: Item = { id: "1", sub: [] }
+    const { nextState } = check((draft) => {
+      draft.list.push(item)
+      draft.list[2].sub.push("x")
+      keyedList(draft.list, "id").get("1")?.sub.push("k")
+      // the state has its own copy: the object the caller keeps is not part of it
+      item.sub.push("lost")
+    })
+    expect(nextState.list[2]).toEqual({ id: "1", sub: ["x", "k"] })
+    expect(item).toEqual({ id: "1", sub: ["lost"] })
+    expect(nextState.list[2]).not.toBe(item)
+  })
+
+  test("a draft follows its item when the list moves it", () => {
+    check((draft) => {
+      const second = draft.list[1]
+      draft.list.shift()
+      second.sub.push("m")
+    })
+    check((draft) => {
+      draft.list.reverse()
+      draft.list[0].sub.push("r")
+      draft.list.sort((a, b) => a.id.length - b.id.length)
+      draft.list[1].sub.push("s")
+    })
+    check((draft) => {
+      draft.list.fill({ id: "f", sub: [] })
+      draft.list[0].sub.push("only the first")
     })
   })
 
-  test("pushing a draft increments its aliasCount", () => {
-    const state = { arr: [] as object[], obj: { value: 1 } }
-    createOps(state, (draft) => {
-      const objDraft = getProxyDraft(draft.obj)
-      expect(objDraft!.aliasCount).toBe(1)
+  test("an item taken out is not in the state: editing it records nothing until it is back", () => {
+    const { ops } = check((draft) => {
+      const last = draft.list.pop()
+      last?.sub.push("m")
+    })
+    expect(ops).toHaveLength(1)
+    const { nextState } = check((draft) => {
+      const last = draft.list.pop() as Item
+      last.sub.push("m")
+      draft.list.unshift(last)
+      last.sub.push("n")
+    })
+    expect(nextState.list[0]).toEqual({ id: "00", sub: ["m", "n"] })
+  })
 
-      draft.arr.push(draft.obj)
-      expect(objDraft!.aliasCount).toBe(2)
+  test("the same draft at two places, or under one that is", () => {
+    check((draft) => {
+      draft.o.b = draft.o.a
+      draft.o.a.n = 2
+      draft.o.b.n = 3
+    })
+    check((draft) => {
+      draft.o.b = draft.o.a
+      delete draft.o.a
+      draft.o.b.n = 3
+    })
+    check((draft) => {
+      draft.o.x = { n: 0, inner: draft.o.a }
+      draft.o.a.n = 5
+      if (draft.o.x.inner) draft.o.x.inner.n = 6
+    })
+    check((draft) => {
+      const a = draft.o.a
+      a.n = 9
+      draft.o.a = state.o.a
     })
   })
 
-  test("assigning a draft to new property increments aliasCount", () => {
-    const state = { a: { value: 1 }, b: null as object | null }
-    createOps(state, (draft) => {
-      const aDraft = getProxyDraft(draft.a)
-      expect(aDraft!.aliasCount).toBe(1)
-
-      draft.b = draft.a
-      expect(aDraft!.aliasCount).toBe(2)
+  test("moving items keeps the identity of those that did not change", () => {
+    const { nextState } = createOps(state, (draft) => {
+      draft.list.reverse()
     })
+    expect(nextState.list[0]).toBe(state.list[1])
+  })
+})
+
+describe("reconcile()", () => {
+  const state = {
+    settings: { theme: "light", lang: "en", nested: { a: 1 } },
+    tasks: [
+      { id: "a", title: "A" },
+      { id: "b", title: "B" },
+    ],
+  }
+
+  test("records only what differs, at the path of the draft", () => {
+    const { nextState, ops } = createOps(state, (draft) => {
+      expect(reconcile(draft.settings, { ...state.settings, theme: "dark" })).toBe(true)
+      expect(reconcile(draft.tasks, state.tasks)).toBe(false)
+    })
+    expect(ops).toEqual([{ kind: "set", path: ["settings"], key: "theme", value: "dark" }])
+    expect(nextState.settings.nested).toBe(state.settings.nested)
+    expect(nextState.tasks).toBe(state.tasks)
+    expect(applyOps(state, ops)).toEqual(nextState)
   })
 
-  test("pop decrements aliasCount of removed element", () => {
-    const state = { arr: [{ value: 1 }] }
-    createOps(state, (draft) => {
-      const elemDraft = getProxyDraft(draft.arr[0])
-      expect(elemDraft!.aliasCount).toBe(1)
-
-      draft.arr.pop()
-      expect(elemDraft!.aliasCount).toBe(0)
+  test("works on lists, on the root, and after other edits of the recipe", () => {
+    const target = [
+      { id: "b", title: "B2" },
+      { id: "c", title: "C" },
+    ]
+    const { nextState, ops } = createOps(state, (draft) => {
+      draft.tasks.push({ id: "z", title: "Z" })
+      reconcile(draft.tasks, target)
+      reconcile(draft, {
+        ...current(draft),
+        settings: { theme: "light", lang: "es", nested: { a: 1 } },
+      })
     })
+    expect(nextState.tasks).toEqual(target)
+    expect(nextState.settings.lang).toBe("es")
+    expect(applyOps(state, ops)).toEqual(nextState)
   })
 
-  test("shift decrements aliasCount of removed element", () => {
-    const state = { arr: [{ value: 1 }, { value: 2 }] }
-    createOps(state, (draft) => {
-      const firstDraft = getProxyDraft(draft.arr[0])
-      expect(firstDraft!.aliasCount).toBe(1)
+  test("refuses what is not a draft, and a change of kind", () => {
+    expect(() => reconcile(state.settings, state.settings)).toThrow()
+    expect(() =>
+      createOps(state, (draft) => void reconcile(draft.tasks as unknown as object, {}))
+    ).toThrow()
+  })
+})
 
-      draft.arr.shift()
-      expect(firstDraft!.aliasCount).toBe(0)
+describe("undefined in a recipe", () => {
+  const state: { a?: number; o: { x?: number; y?: number }; l: (number | undefined)[] } = {
+    a: 1,
+    o: { x: 1 },
+    l: [1, 2],
+  }
+
+  test("a property set to undefined is deleted, and one that was not there stays so", () => {
+    const { nextState, ops } = createOps(state, (draft) => {
+      draft.a = undefined
+      draft.o.y = undefined
     })
+    expect(ops).toEqual([{ kind: "delete", path: [], key: "a" }])
+    expect(nextState).toEqual({ o: { x: 1 }, l: [1, 2] })
+    expect("a" in nextState).toBe(false)
+    expect(applyOps(state, ops)).toEqual(nextState)
   })
 
-  test("splice removes and adds track aliasCount correctly", () => {
-    const state = { arr: [{ a: 1 }, { a: 2 }, { a: 3 }], extra: { a: 4 } }
-    createOps(state, (draft) => {
-      const elem0 = getProxyDraft(draft.arr[0])
-      const elem1 = getProxyDraft(draft.arr[1])
-      const extra = getProxyDraft(draft.extra)
-
-      expect(elem0!.aliasCount).toBe(1)
-      expect(elem1!.aliasCount).toBe(1)
-      expect(extra!.aliasCount).toBe(1)
-
-      // Remove elem0 and elem1, insert extra
-      draft.arr.splice(0, 2, draft.extra)
-
-      expect(elem0!.aliasCount).toBe(0) // removed
-      expect(elem1!.aliasCount).toBe(0) // removed
-      expect(extra!.aliasCount).toBe(2) // now at extra AND arr[0]
+  test("undefined properties of what is assigned or inserted are left out", () => {
+    const { nextState, ops } = createOps(state, (draft) => {
+      draft.o = { x: undefined, y: 2 }
+      reconcile(draft, { ...current(draft), a: undefined })
     })
+    expect(ops).toEqual([
+      { kind: "set", path: [], key: "o", value: { y: 2 } },
+      { kind: "delete", path: [], key: "a" },
+    ])
+    expect(Object.keys(nextState.o)).toEqual(["y"])
+    expect(applyOps(state, ops)).toEqual(nextState)
   })
 
-  test("delete decrements aliasCount", () => {
-    const state = { a: { value: 1 } } as { a?: { value: number } }
-    createOps(state, (draft) => {
-      const aDraft = getProxyDraft(draft.a)
-      expect(aDraft!.aliasCount).toBe(1)
-
-      delete draft.a
-      expect(aDraft!.aliasCount).toBe(0)
+  test("a list has no place for undefined: the operation carries it and is refused later", () => {
+    const { ops } = createOps(state, (draft) => {
+      draft.l[0] = undefined
     })
-  })
-
-  test("replacing a property decrements old and increments new aliasCount", () => {
-    const state = { prop: { old: true }, other: { new: true } }
-    createOps(state, (draft) => {
-      const oldDraft = getProxyDraft(draft.prop)
-      const newDraft = getProxyDraft(draft.other)
-
-      expect(oldDraft!.aliasCount).toBe(1)
-      expect(newDraft!.aliasCount).toBe(1)
-
-      ;(draft as Record<string, unknown>).prop = draft.other
-
-      expect(oldDraft!.aliasCount).toBe(0)
-      expect(newDraft!.aliasCount).toBe(2)
-    })
-  })
-
-  test("multiple aliasing tracks correctly", () => {
-    const state = { arr: [] as object[], obj: { x: 1 } }
-    createOps(state, (draft) => {
-      const objDraft = getProxyDraft(draft.obj)
-
-      draft.arr.push(draft.obj) // aliasCount = 2
-      draft.arr.push(draft.obj) // aliasCount = 3
-      draft.arr.push(draft.obj) // aliasCount = 4
-
-      expect(objDraft!.aliasCount).toBe(4)
-
-      draft.arr.pop() // aliasCount = 3
-      expect(objDraft!.aliasCount).toBe(3)
-    })
+    expect(ops).toEqual([{ kind: "set", path: ["l"], key: 0, value: undefined }])
   })
 })

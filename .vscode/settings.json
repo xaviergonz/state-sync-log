@@ -14,7 +14,8 @@
     "titleBar.activeBackground": "#af1158",
     "titleBar.activeForeground": "#e7e7e7",
     "titleBar.inactiveBackground": "#af115899",
-    "titleBar.inactiveForeground": "#e7e7e799"
+    "titleBar.inactiveForeground": "#e7e7e799",
+    "commandCenter.foreground": "#e7e7e7"
   },
   "peacock.color": "#af1158",
   "cmake.ignoreCMakeListsMissing": true

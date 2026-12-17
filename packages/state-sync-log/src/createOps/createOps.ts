@@ -7,13 +7,22 @@
 
 import { current } from "./current"
 import { draftify } from "./draftify"
-import type { CreateOpsResult, Draft } from "./interface"
-import { getProxyDraft, isDraft, isDraftable, isEqual, revokeProxy } from "./utils"
+import type { StateSyncLogCreateOpsResult, StateSyncLogDraft, StateSyncLogOp } from "./interface"
+import { getProxyDraft, isDraft, isDraftable, revokeProxy } from "./utils"
+
+function prepareState<T extends object>(base: T): T {
+  const state = isDraft(base) ? current(base as StateSyncLogDraft<T>) : base
+  if (!isDraftable(state)) {
+    throw new TypeError(`createOps() only supports plain objects and arrays.`)
+  }
+  return state
+}
 
 /**
  * Create operations from mutable-style mutations.
  *
- * @param base - The base state (will not be mutated)
+ * @param base - The base state (will not be mutated): a JSON value, made of plain objects,
+ *   arrays without holes and JSON primitives
  * @param mutate - A function that mutates the draft
  * @returns An object containing the next state and the operations performed
  *
@@ -35,63 +44,62 @@ import { getProxyDraft, isDraft, isDraftable, isEqual, revokeProxy } from "./uti
  */
 export function createOps<T extends object>(
   base: T,
-  mutate: (draft: Draft<T>) => void
-): CreateOpsResult<T> {
-  // Handle case where base is already a draft
-  const state = isDraft(base) ? current(base as Draft<T>) : base
-
-  // Validate that state is draftable
-  if (!isDraftable(state)) {
-    throw new Error(`createOps() only supports plain objects and arrays.`)
-  }
-
-  // Create draft
-  const [draft, finalize] = draftify(state)
-
-  // Run mutation
-  let result: unknown
+  mutate: (draft: StateSyncLogDraft<T>) => void | undefined
+): StateSyncLogCreateOpsResult<T> {
+  const [draft, finalize] = draftify(prepareState(base))
   try {
-    result = mutate(draft as Draft<T>)
+    checkReturned(mutate(draft as StateSyncLogDraft<T>), draft)
   } catch (error) {
     revokeProxy(getProxyDraft(draft))
     throw error
   }
-
-  // Handle return value
-  const proxyDraft = getProxyDraft(draft)!
-
-  // Check for invalid return values
-  if (result !== undefined && !isDraft(result)) {
-    if (!isEqual(result, draft) && proxyDraft.operated) {
-      throw new Error(
-        `Either the value is returned as a new non-draft value, or only the draft is modified without returning any value.`
-      )
-    }
-    // User returned a new value - use it as the next state
-    // Note: We don't support rawReturn, so returning a non-draft value replaces the state
-    // but we can't generate meaningful ops for this case
-    if (result !== undefined) {
-      const [, ops] = finalize([])
-      return { nextState: result as T, ops }
-    }
-  }
-
-  // Standard flow - finalize the draft
-  if (result === draft || result === undefined) {
-    const [nextState, ops] = finalize([])
-    return { nextState, ops }
-  }
-
-  // Returned a different draft (child)
-  const returnedProxyDraft = getProxyDraft(result)
-  if (returnedProxyDraft) {
-    if (returnedProxyDraft.operated) {
-      throw new Error(`Cannot return a modified child draft.`)
-    }
-    const [, ops] = finalize([])
-    return { nextState: current(result as object) as T, ops }
-  }
-
-  const [nextState, ops] = finalize([])
+  const [nextState, ops] = finalize()
   return { nextState, ops }
+}
+
+/**
+ * What a recipe returns: nothing, or the draft it was given. Anything else would be a value it
+ * meant as the next state, which no op says.
+ */
+function checkReturned(result: unknown, draft: unknown): void {
+  if (result !== undefined && result !== draft) {
+    throw new TypeError(
+      "A recipe returns nothing: it changes the draft it is given (replace(draft, value) puts a whole new value)"
+    )
+  }
+}
+
+/**
+ * The ops of a recipe, without the next state, which is not put together: what an edit, a check
+ * and a migration need, since they apply the ops themselves. The ops are recorded as the recipe
+ * writes, and what it returns is checked as `createOps` checks it.
+ */
+export function recordOps<T extends object>(
+  base: T,
+  mutate: (draft: StateSyncLogDraft<T>) => void | undefined
+): StateSyncLogOp[] {
+  const recording = startRecording(base)
+  try {
+    checkReturned(mutate(recording.draft), recording.draft)
+  } finally {
+    recording.finish()
+  }
+  return recording.ops
+}
+
+/**
+ * A draft of `base` whose ops are recorded as it is written, for a recipe that is not one
+ * function of that draft. `finish` has to be called, whatever happens: the draft is no good
+ * after it, and `ops` are the ones written until then.
+ */
+export function startRecording<T extends object>(
+  base: T
+): { draft: StateSyncLogDraft<T>; ops: StateSyncLogOp[]; finish(): void } {
+  const [draft] = draftify(prepareState(base), false)
+  const proxyDraft = getProxyDraft(draft)!
+  return {
+    draft: draft as StateSyncLogDraft<T>,
+    ops: proxyDraft.finalities.ops,
+    finish: () => revokeProxy(proxyDraft),
+  }
 }

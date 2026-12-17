@@ -3,10 +3,13 @@
  * Removed tests using Map/Set/mark features (not supported)
  */
 
-import { createOps, current, Draft, isDraft } from "../../src/createOps"
+import { createOps } from "../../src/createOps/createOps"
+import { current } from "../../src/createOps/current"
+import type { StateSyncLogDraft } from "../../src/createOps/interface"
+import { isDraft } from "../../src/createOps/utils"
 
 // Helper to adapt mutative's `create` API to our `createOps` API
-function create<T extends object>(data: T, fn: (draft: Draft<T>) => void): T {
+function create<T extends object>(data: T, fn: (draft: StateSyncLogDraft<T>) => void): T {
   const { nextState } = createOps(data, fn)
   return nextState
 }
@@ -47,7 +50,7 @@ describe("current", () => {
 
         draft.arr[0].bar = { foobar: "str" }
         draft.arr[0].bar.foobar = "baz"
-        expect(isDraft(draft.arr[0].bar)).toBe(false)
+        expect(isDraft(draft.arr[0].bar)).toBe(true)
 
         data.foo = "new str1"
         draft.arr[0].data = data
@@ -64,7 +67,7 @@ describe("current", () => {
 
         draft.obj.bar = { foobar: "str" }
         draft.obj.bar!.foobar = "baz"
-        expect(isDraft(draft.obj.bar)).toBe(false)
+        expect(isDraft(draft.obj.bar)).toBe(true)
 
         data.foo = "new str4"
         draft.obj.data = data
@@ -140,8 +143,9 @@ test("#47 current creates new copies of the objects where unnecessary", () => {
   const withCreate = create(original, (draft) => {
     draft.x.y = yReplace
   })
-  expect(withCreate.x.y === yReplace).toBe(true)
-  expect(withCreate.x.y.z[0] === obj).toBe(true)
+  // the state keeps its own copy of what is assigned
+  expect(withCreate.x.y).toEqual(yReplace)
+  expect(withCreate.x.y === yReplace).toBe(false)
 })
 
 test("Avoid deep copies", () => {
@@ -153,7 +157,7 @@ test("Avoid deep copies", () => {
     delete draft.a
     draft.x1 = { y1: { z1: obj }, a }
     const c = current(draft)
-    expect(c.x1.y1.z1).toBe(obj)
+    expect(c.x1.y1.z1).toEqual(obj)
     expect(JSON.stringify(c)).toMatchInlineSnapshot(
       `"{"x":{"y":{"z":{"k":42}}},"x1":{"y1":{"z1":{"k":42}},"a":{"c":2}}}"`
     )
@@ -171,7 +175,7 @@ test("nested create() - Avoid deep copies", () => {
     create(base, (draft) => {
       draft.x1 = { y1: { z1: obj }, a }
       const c = current(draft)
-      expect(c.x1.y1.z1).toBe(obj)
+      expect(c.x1.y1.z1).toEqual(obj)
       expect(JSON.stringify(c)).toMatchInlineSnapshot(
         `"{"x":{"y":{"z":{"k":42}}},"a":{"c":1},"x1":{"y1":{"z1":{"k":42}},"a":{"c":2}}}"`
       )

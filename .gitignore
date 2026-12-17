@@ -3,3 +3,4 @@
 /*.log
 .turbo
 /**/.DS_Store
+/.pnpm-store/

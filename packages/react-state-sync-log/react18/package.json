@@ -1,0 +1,9 @@
+{
+  "name": "react-state-sync-log-react18",
+  "private": true,
+  "description": "Only holds React 18, so that the tests of react-state-sync-log also run against it.",
+  "devDependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  }
+}

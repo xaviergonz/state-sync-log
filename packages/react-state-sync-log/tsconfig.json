@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": true,
+    "jsx": "react-jsx",
+    "paths": {
+      "state-sync-log": ["../state-sync-log/src/index.ts"],
+      "state-sync-log/*": ["../state-sync-log/src/*.ts"]
+    }
+  },
+  "include": ["./src"]
+}

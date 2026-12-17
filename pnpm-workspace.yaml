@@ -1,3 +1,4 @@
 packages:
   - packages/*
-
+  - packages/react-state-sync-log/react18
+  - apps/*

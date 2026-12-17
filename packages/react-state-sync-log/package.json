@@ -1,0 +1,63 @@
+{
+  "name": "react-state-sync-log",
+  "version": "0.1.0",
+  "description": "React hooks for state-sync-log documents: load one, read its state with tracked selectors and follow its status.",
+  "keywords": [
+    "react",
+    "hooks",
+    "state-sync-log",
+    "collaboration",
+    "offline-first"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xaviergonz/state-sync-log.git"
+  },
+  "license": "MIT",
+  "author": "Javier Gonzalez Garces",
+  "source": "./src/index.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs",
+      "default": "./dist/index.mjs"
+    }
+  },
+  "module": "./dist/index.mjs",
+  "main": "./dist/index.cjs",
+  "types": "./dist/types/index.d.ts",
+  "sideEffects": false,
+  "files": [
+    "src",
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "quick-build": "tsc",
+    "quick-build-tests": "tsc -p test",
+    "copy-root-files": "shx cp ../../LICENSE .",
+    "build": "pnpm quick-build && pnpm copy-root-files && shx rm -rf dist && vite build",
+    "test": "vitest run && vitest run --config vitest.react18.config.mts"
+  },
+  "peerDependencies": {
+    "react": "^18.0.0 || ^19.0.0",
+    "state-sync-log": "workspace:^"
+  },
+  "devDependencies": {
+    "@types/node": "^25.0.3",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "jsdom": "^26.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "shx": "^0.4.0",
+    "state-sync-log": "workspace:*",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.6",
+    "vite-plugin-dts": "^4.5.4",
+    "vitest": "^4.0.15"
+  }
+}

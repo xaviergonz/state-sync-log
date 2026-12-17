@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>state-sync-log · todo list</title>
+    <style>
+      body { font: 16px system-ui; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
+      li { cursor: pointer; padding: 0.2rem 0; }
+      #status, #disk { color: gray; }
+      #message { color: crimson; }
+      #list { position: relative; }
+      .cursor { position: absolute; pointer-events: none; font-size: 12px; padding: 0 4px;
+        background: royalblue; color: white; border-radius: 0 6px 6px 6px; }
+    </style>
+  </head>
+  <body>
+    <h1>Todo list</h1>
+    <p id="status"></p>
+    <form id="form"><input id="text" placeholder="What needs doing?" /> <button>Add</button></form>
+    <!-- cursors are placed relative to the list, which sits elsewhere in each window -->
+    <div id="list">
+      <ul id="todos"></ul>
+      <div id="cursors"></div>
+    </div>
+    <p id="message"></p>
+    <p id="disk"></p>
+    <script type="module" src="/src/browser.ts"></script>
+  </body>
+</html>

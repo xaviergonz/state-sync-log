@@ -23,7 +23,6 @@
     "enabled": true,
     "rules": {
       "recommended": true,
-      "a11y": { "useKeyWithClickEvents": "off" },
       "complexity": {
         "noBannedTypes": "off",
         "noExcessiveCognitiveComplexity": "off",
@@ -52,7 +51,7 @@
         "useConsistentArrayType": "off",
         "useFilenamingConvention": "off",
         "useForOf": "off",
-        "useImportType": "off",
+        "useImportType": "error",
         "useNamingConvention": "off",
         "useTemplate": "off",
         "useAsConstAssertion": "error",
@@ -64,22 +63,31 @@
         "noInferrableTypes": "error"
       },
       "suspicious": {
-        "noArrayIndexKey": "off",
         "noAssignInExpressions": "off",
         "noConfusingVoidType": "off",
         "noConsole": "off",
         "noEmptyBlockStatements": "off",
         "noEmptyInterface": "off",
-        "noExplicitAny": "off",
-        "noMisplacedAssertion": "off",
-        "noReactSpecificProps": "off"
+        "noExplicitAny": "error",
+        "noMisplacedAssertion": "off"
       }
     },
     "includes": [
-      "**/packages/state-sync-log/src/**/*.ts",
-      "**/packages/state-sync-log/test/**/*.ts"
+      "**/packages/*/src/**/*.ts",
+      "**/packages/*/test/**/*.ts",
+      "**/packages/*/test/**/*.tsx",
+      "**/packages/*/*.mts",
+      "**/apps/*/src/**/*.ts",
+      "**/apps/*/test/**/*.ts",
+      "**/apps/*/vite.config.ts"
     ]
   },
+  "overrides": [
+    {
+      "includes": ["**/test/**/*.ts", "**/test/**/*.tsx"],
+      "linter": { "rules": { "suspicious": { "noExplicitAny": "off" } } }
+    }
+  ],
   "javascript": {
     "formatter": {
       "trailingCommas": "es5",

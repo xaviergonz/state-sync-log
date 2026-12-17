@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": true,
+    "paths": {
+      "state-sync-log": ["../state-sync-log/src/index.ts"]
+    }
+  },
+  "include": ["./src"]
+}

@@ -3,10 +3,12 @@
  * Removed tests using mark feature (not supported)
  */
 
-import { createOps, Draft, isDraft } from "../../src/createOps"
+import { createOps } from "../../src/createOps/createOps"
+import type { StateSyncLogDraft } from "../../src/createOps/interface"
+import { isDraft } from "../../src/createOps/utils"
 
 // Helper to adapt mutative's `create` API to our `createOps` API
-function create<T extends object>(data: T, fn: (draft: Draft<T>) => void): T {
+function create<T extends object>(data: T, fn: (draft: StateSyncLogDraft<T>) => void): T {
   const { nextState } = createOps(data, fn)
   return nextState
 }

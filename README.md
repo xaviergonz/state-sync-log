@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./logo.png" height="220" />
+  <img src="https://raw.githubusercontent.com/xaviergonz/state-sync-log/master/banner.svg" width="640" alt="state-sync-log" />
 </p>
 <p align="center">
   <i>State synchronization log for collaborative applications. <b>Validate every change before it happens.</b></i>
@@ -9,10 +9,10 @@
   <a aria-label="NPM version" href="https://www.npmjs.com/package/state-sync-log">
     <img src="https://img.shields.io/npm/v/state-sync-log.svg?style=for-the-badge&logo=npm&labelColor=333" />
   </a>
-  <a aria-label="License" href="./LICENSE">
+  <a aria-label="License" href="https://github.com/xaviergonz/state-sync-log/blob/master/LICENSE">
     <img src="https://img.shields.io/npm/l/state-sync-log.svg?style=for-the-badge&labelColor=333" />
   </a>
-  <a aria-label="Types" href="./packages/state-sync-log/tsconfig.json">
+  <a aria-label="Types" href="https://github.com/xaviergonz/state-sync-log/blob/master/packages/state-sync-log/tsconfig.json">
     <img src="https://img.shields.io/npm/types/state-sync-log.svg?style=for-the-badge&logo=typescript&labelColor=333" />
   </a>
   <br />
@@ -24,453 +24,250 @@
   </a>
 </p>
 
-## The Problem with Standard CRDTs
 
-Tools like Yjs and Automerge are amazing for text editing because **they never reject a change**—they just merge everything.
+## The problem with merging everything
 
-But for **business applications**, most often than not we have rules where "merging everything" can result in a bug. For example, if you have a "WIP Limit" of 3 tasks in a Kanban board and users drag two tasks in at once, you end up with 4 tasks.
+Tools like Yjs and Automerge are great for text because **they never reject a change**: they merge everything.
 
-## The Solution: state-sync-log
+Business applications usually have rules, and "merge everything" breaks them. With a WIP limit of 3 tasks on a Kanban column, two users dragging a task in at the same time leave 4.
 
-`state-sync-log` is a **Validated Replicated State Machine** built on a custom, lightweight CRDT designed specifically for this use case. Unlike traditional CRDTs that merge everything:
+## What state-sync-log does
 
-**Every transaction is validated against your business logic before it is applied.**
+A server puts every transaction of a document in one order. Every client replays that order with the same rules, so **every client accepts and rejects exactly the same transactions**, including the ones written offline.
 
-If a peer sends an invalid transaction your clients **reject it strictly and deterministically**, even when the change itself was made while offline.
+- 🛡️ **Validation is the point.** One deterministic function that checks a state and throws if it is not valid. If it throws, the transaction never happened, for anybody.
+- 🏎️ **Optimistic.** A local change shows at once. If the log later rejects it, the state rolls back and you are told.
+- ✈️ **Offline.** Edits wait in an outbox, survive a reload, and are sent when the network is back.
+- 📦 **Plain JSON.** Your state is ordinary immutable objects and arrays (frozen: a stray write throws instead of corrupting the document).
+- 🙈 **A server that knows nothing.** It orders opaque bytes and stores blobs. It never parses your data and never runs your rules, so it stays cheap: per transaction, one append and one fan-out.
+- 💾 **Small.** Clients fold the log into a chunked snapshot; what the server keeps is close to the size of the JSON, and a commit uploads only the chunks that changed.
 
-### Comparison
-
-| Feature | state-sync-log | Standard CRDTs (Yjs, Automerge) |
+| | state-sync-log | CRDTs (Yjs, Automerge) |
 | :--- | :---: | :---: |
-| **Conflict Strategy** | 🫸 **Reject Invalid Changes** | 🔀 **Merge Everything** |
-| **Data Model** | Plain JSON | Specialized Types (Y.Map, Y.Array) |
-| **Validation** | ✅ First-class citizen | ❌ Not possible (by design) |
-| **Best For** | Business logic, Forms, Games, CRUD, Complex editors | Text editing, Drawing, Notes |
+| **Conflicts** | 🫸 Reject what breaks the rules | 🔀 Merge everything |
+| **Data model** | Plain JSON | Special types |
+| **Server** | Required, but data-blind | Optional |
+| **Best for** | Business rules, forms, games, CRUD, structured editors | Text, drawing, notes |
 
----
-
-## Example: Kanban Board with WIP Limits
-
-Imagine a Kanban board where you strictly enforce a limit of **3 tasks** in the "Doing" column.
-
-```ts
-import { createStateSyncLog, SyncLogDoc } from "state-sync-log"
-
-type Task = { id: string; title: string; status: "todo" | "doing" | "done" }
-type State = { tasks: Task[] }
-
-// 1. Define your business rules
-const validate = (state: State) => {
-  // RULE: Cannot have more than 3 tasks in 'doing'
-  const doingCount = state.tasks.filter(t => t.status === "doing").length
-  if (doingCount > 3) return false
-
-  // RULE: Tasks must always have a title
-  if (state.tasks.some(t => t.title.trim() === "")) return false
-
-  return true
-}
-
-// 2. Initialize the log
-const log = createStateSyncLog<State>({
-  syncLogDoc: new SyncLogDoc(),
-  validate,
-  retentionWindowMs: 14 * 24 * 60 * 60 * 1000, // 2 weeks
-})
-
-// 3. Try to move a 4th task to "doing"
-// If another user already filled the slot, this operation
-// will be REJECTED on all clients (including this one).
-log.emit([
-  { kind: "set", path: ["tasks", 3], key: "status", value: "doing" }
-])
-```
-
-## Features
-
-- 🛡️ **Bulletproof Validation**: Define a single `(state) => boolean` function. If it returns false, the transaction never happened.
-- ⏭️ **Replayable History**: Since it's an event log, you can replay history to see exactly *how* a state was reached (up to the nearest checkpoint).
-- 🏎️ **Optimistic UI**: Changes apply instantly locally. If they are later rejected (due to a conflict with a remote peer), the state automatically rolls back.
-- 📦 **Plain JSON**: Work with standard JS objects and arrays. No need to learn `ymap.get('foo')` syntax.
-- 🔌 **Network Agnostic**: Works with any transport layer (WebSockets, WebRTC, etc.). Bring your own sync.
-- 💾 **Storage Efficient**: Built-in checkpointing and retention policies keep your data small and fast.
-- 🪶 **Minimal CRDT Overhead**: Custom set-once LWW-Map design stays close to raw JSON size.
-
-### CRDT Size Comparison
-
-After 100 checkpoint cycles (10,000 total set/delete operations), with only the final checkpoint remaining:
-
-| Library | Encoded Size | Overhead vs JSON |
-| :--- | ---: | ---: |
-| *JSON baseline* | *~16 KB* | *1×* |
-| **state-sync-log** | **~16 KB** | **~1%** |
-| Yjs | ~305 KB | ~20× |
-| json-joy | ~348 KB | ~22× |
-| Automerge | ~517 KB | ~33× |
-| Loro | ~874 KB | ~56× |
-
-> **Note:** This benchmark simulates a realistic state-sync-log workload: 100 transactions → checkpoint → delete all transactions, repeated 100 times. Results may vary based on your specific use case.
+**[Tutorial](https://github.com/xaviergonz/state-sync-log/blob/master/docs/README.md)**: the whole API step by step, with examples. How it works underneath: [algorithm.md](https://github.com/xaviergonz/state-sync-log/blob/master/algorithm.md).
 
 ## Contents
 
 - [Installation](#installation)
-- [API Reference](#api-reference)
-- [Operations](#operations)
-- [Generating Operations with createOps](#generating-operations-with-createops)
-- [Integration with MobX, Signals, etc](#integration-with-mobx-signals-etc)
-- [Storage Efficiency (Advanced)](#storage-efficiency-advanced)
-- [Gotchas & Limitations](#gotchas--limitations)
-- [Contributing](#contributing)
-- [License](#license)
+- [Quick start](#quick-start)
+- [Run it](#run-it)
+- [Where to go next](#where-to-go-next)
+- [Gotchas](#gotchas)
 
 ## Installation
 
 ```bash
 npm install state-sync-log
-# or
-pnpm add state-sync-log
-# or
-yarn add state-sync-log
 ```
 
-## Integration with MobX, Signals, etc
+| Entry | What is in it |
+| --- | --- |
+| `state-sync-log` | `StateSyncLogDoc` (client), `StateSyncLogStore` (server), ops and `createOps` |
+| `state-sync-log/websocket` | `StateSyncLogWebSocketClient` (client: one socket that reconnects, for all its documents) and `StateSyncLogWebSocketServer` (server) |
+| `state-sync-log/protocol` | The protocol the WebSocket transport speaks, for any binary message channel of your own |
+| `state-sync-log/indexeddb` | Local persistence for the browser |
+| `state-sync-log/undo` | An undo and redo manager for the edits of a client, that undoes by key and works offline |
+| `state-sync-log/ephemeral` | What is shared but never saved, such as cursors or who is here, over the same connection |
+| `state-sync-log/sqlite` | On SQLite (`node:sqlite`): a store storage, and local persistence for desktop apps and CLIs |
 
-You don't have to replace your existing state manager. `state-sync-log` is designed to drive them.
+The quick start below also uses [`ws`](https://github.com/websockets/ws)
+for the WebSocket server (`npm install ws`); any WebSocket server will do. The examples use
+`await` at the top of a file, so they are ES modules (`"type": "module"` in `package.json`, or
+`.mjs` / `.mts` files). `state-sync-log/sqlite` needs a Node that has `node:sqlite` (22.5 or
+later).
 
-Using `applyOps`, you can surgically apply updates to **MobX**, **Preact Signals**, or any mutable store:
+Bindings, each its own package: [`react-state-sync-log`](https://github.com/xaviergonz/state-sync-log/blob/master/packages/react-state-sync-log),
+[`mobx-state-sync-log`](https://github.com/xaviergonz/state-sync-log/blob/master/packages/mobx-state-sync-log),
+[`mobx-keystone-state-sync-log`](https://github.com/xaviergonz/state-sync-log/blob/master/packages/mobx-keystone-state-sync-log).
 
-```ts
-import { applyOps } from "state-sync-log"
-import { observable } from "mobx"
+## Quick start
 
-// 1. Create your mutable MobX store (init with current state)
-const store = observable(log.getState())
+An application has three parts: **shared code** (the type of the state and the rules), **a server** (it holds the documents and orders their transactions; it never reads your state and never runs your rules), and **clients** (each one loads a document, shows it, and edits it).
 
-// 2. Sync it!
-log.subscribe((newState, getAppliedOps) => {
-  // getAppliedOps is a lazy getter (computing reconciliation diffs only when requested)
-  const appliedOps = getAppliedOps()
+The example is a Kanban board that never has more than 3 tasks in "doing". The [tutorial](https://github.com/xaviergonz/state-sync-log/blob/master/docs/01-getting-started.md) starts from this same code.
 
-  // Apply ONLY the changes (efficient!)
-  applyOps(appliedOps, store)
-})
-```
-
-By default, `applyOps` deep clones values before inserting them to prevent aliasing. For better performance, you can disable cloning if you guarantee op values won't be mutated:
-
-```ts
-// Calculate ops first
-const appliedOps = getAppliedOps()
-applyOps(appliedOps, store, { cloneValues: false })
-```
-
-## API Reference
-
-### `createStateSyncLog(options)`
-
-Initializes the synchronization log.
+### The shared code
 
 ```ts
-import { createStateSyncLog, SyncLogDoc } from "state-sync-log"
+// board.ts: imported by every client. The server does not need it.
+import { failValidation } from "state-sync-log"
 
-const log = createStateSyncLog<State>({
-  syncLogDoc: new SyncLogDoc(),
-  validate: (state) => state.inventory >= 0
-})
-```
+export type Task = { id: string; title: string; status: "todo" | "doing" | "done" }
+export type Board = { tasks: Task[]; tags: string[]; settings: { theme: string } }
 
-**Options:**
+export const emptyBoard: Board = { tasks: [], tags: [], settings: { theme: "light" } }
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `syncLogDoc` | `SyncLogDoc` | **Required.** The SyncLogDoc CRDT instance. |
-| `validate` | `(state: State) => boolean` | Optional gatekeeper function. If it returns `false`, the transaction is dropped. |
-| `clientId` | `string` | Optional unique ID. Auto-generated if omitted. |
-| `retentionWindowMs` | `number` | **Required.** Time to keep transaction history before pruning (recommended: 2 weeks). Helps keep storage small. Use `undefined` to disable pruning. |
-
-### `StateSyncLogController`
-
-The object returned by `createStateSyncLog`.
-
-#### `getState(): State`
-
-Returns the current, validated state. Uses structural sharing for efficient immutable updates.
-
-#### `emit(ops: Op[]): void`
-
-Propose a change. The change applies optimistically but may be reverted if it conflicts with a remote change that renders it invalid.
-
-#### `subscribe(callback): UnsubscribeFn`
-
-Listen for state changes. The callback receives the new state and a lazy getter function for the operations applied.
-
-```ts
-log.subscribe((newState, getAppliedOps) => {
-  const appliedOps = getAppliedOps()
-  render(newState)
-})
-```
-
-#### `reconcileState(targetState: State): void`
-
-Automatically calculates the operations needed to turn the current state into `targetState` and emits them. Great for "Reset to Default" features.
-
-#### `createCheckpoint()` / `addCheckpoint()`
-
-For checkpointing. See [Storage Efficiency (Advanced)](#storage-efficiency-advanced).
-
-#### `dispose(): void`
-
-Stop listening and cleanup.
-
-## Operations
-
-These are the atomic building blocks of your transactions.
-
-### `set` (Objects)
-
-Sets a property on an object.
-
-```ts
-{ kind: "set", path: ["users", "u1"], key: "name", value: "Alice" }
-```
-
-### `delete` (Objects)
-
-Removes a property (equivalent of setting a property to `undefined`).
-
-```ts
-{ kind: "delete", path: ["users", "u1"], key: "avatarUrl" }
-```
-
-### `splice` (Arrays)
-
-Insert, remove, or replace items in an array.
-
-```ts
-// Remove 1 item at index 0, insert "New Item"
-{ kind: "splice", path: ["todoList"], index: 0, deleteCount: 1, inserts: ["New Item"] }
-```
-
-### `addToSet` (Arrays)
-
-Adds an item only if it doesn't exist (like a Set).
-
-```ts
-{ kind: "addToSet", path: ["tags"], value: "urgent" }
-```
-
-### `deleteFromSet` (Arrays)
-
-Removes an item if it exists.
-
-```ts
-{ kind: "deleteFromSet", path: ["tags"], value: "deprecated" }
-```
-
-## Generating Operations with `createOps`
-
-Writing operations by hand can be tedious and error-prone. The `createOps` utility lets you describe changes using familiar mutable-style JavaScript code, and it automatically generates the corresponding operations.
-
-### Basic Usage
-
-```ts
-import { createOps } from "state-sync-log/createOps"
-
-const state = { list: [{ text: "Learn", done: false }] }
-
-const { nextState, ops } = createOps(state, (draft) => {
-  // Mutate the draft like you would a normal object
-  draft.list[0].done = true
-  draft.list.push({ text: "Practice", done: false })
-})
-
-// ops contains the operations that were performed:
-// [
-//   { kind: 'set', path: ['list', 0], key: 'done', value: true },
-//   { kind: 'splice', path: ['list'], index: 1, deleteCount: 0, inserts: [{ text: 'Practice', done: false }] }
-// ]
-
-// nextState is the new immutable state (original state is unchanged)
-```
-
-### Supported Mutations
-
-- **Object properties**: `draft.user.name = "Alice"` generates a `set` op
-- **Delete properties**: `delete draft.user.avatar` generates a `delete` op
-- **Array methods**: `push`, `pop`, `shift`, `unshift`, `splice`, `fill`, `sort`, `reverse`, `copyWithin` all generate `splice` ops
-- **Array index assignment**: `draft.list[0] = newItem` generates a `set` op
-- **Array length**: `draft.list.length = 5` generates a `set` op for length
-
-### Utility Functions
-
-#### `original(draft)`
-
-Returns the original (unmodified) value from a draft. Useful for comparisons.
-
-```ts
-import { createOps, original } from "state-sync-log/createOps"
-
-createOps(state, (draft) => {
-  if (original(draft.user) !== draft.user) {
-    console.log("User was modified")
+// the rules: a function that throws if a state is not valid
+export const validate = (board: Board) => {
+  if (board.tasks.filter((task) => task.status === "doing").length > 3) {
+    failValidation("at most 3 tasks in doing")
   }
-})
-```
-
-#### `current(draft)`
-
-Returns a snapshot of the current state of the draft (deep clone).
-
-```ts
-import { createOps, current } from "state-sync-log/createOps"
-
-createOps(state, (draft) => {
-  draft.count++
-  console.log(current(draft)) // { count: 1 }
-})
-```
-
-#### `isDraft(value)` / `isDraftable(value)`
-
-Check if a value is a draft or can be made into one.
-
-```ts
-import { isDraft, isDraftable } from "state-sync-log/createOps"
-
-isDraft(someDraft) // true for draft proxies
-isDraftable({ a: 1 }) // true for plain objects/arrays
-isDraftable(new Date()) // false for class instances
-```
-
-#### `addToSet(draft, path, value)` / `deleteFromSet(draft, path, value)`
-
-Helpers for treating arrays as sets (no duplicates).
-
-```ts
-import { createOps, addToSet, deleteFromSet } from "state-sync-log/createOps"
-
-const { ops } = createOps({ tags: ["a", "b"] }, (draft) => {
-  addToSet(draft, ["tags"], "c") // Adds "c" since it doesn't exist
-  addToSet(draft, ["tags"], "a") // No-op, "a" already exists
-  deleteFromSet(draft, ["tags"], "b") // Removes "b"
-})
-// ops: [{ kind: 'addToSet', ... }, { kind: 'deleteFromSet', ... }]
-```
-
-## Storage Efficiency (Advanced)
-
-Since this is an append-only log, you might worry about it growing forever. We solved that.
-
-### 🗜️ Checkpointing & Retention
-
-`state-sync-log` can periodically checkpoint the log into a **snapshot checkpoint**.
-
-- **Checkpoints:** New peers just load the latest snapshot + recent ops. Fast load times!
-- **Retention Window:** Old transaction history is automatically pruned after a set time (recommended: 2 weeks).
-- **Result:** You get a full audit trail for recent history, without unboundedly growing storage.
-
-### Why Coordinated Checkpointing?
-
-When two clients checkpoint independently while offline, data can be lost:
-
-1. Client A creates Checkpoint_A with only A's transactions
-2. Client B creates Checkpoint_B with only B's transactions
-3. On sync, one checkpoint "wins" based on transaction count
-4. The losing client's transactions are lost
-
-**The solution:** Checkpointing must be coordinated so that all clients share the same checkpoint.
-
-> **Note:** It's fine if a checkpoint is created while some clients are offline. When an offline client reconnects and syncs, its changes are automatically rebased on top of the checkpoint. The CRDT layer handles this seamlessly.
-
-### Option 1: Server-Mediated Checkpointing
-
-The server coordinates checkpointing by asking a connected client to create a checkpoint, then broadcasting it to all connected clients.
-
-**Pros:** Server doesn't need to maintain the document state in memory.
-**Cons:** Requires coordination protocol between server and clients.
-
-```ts
-// Server-side (pseudo-code)
-async function handleCheckpointing() {
-  // 1. Pick a connected client to create the checkpoint
-  const client = pickConnectedClient()
-
-  // 2. Ask client to create checkpoint
-  const checkpoint = await client.requestCheckpoint()
-
-  // 3. Broadcast to ALL connected clients
-  for (const c of connectedClients) {
-    c.sendCheckpoint(checkpoint)
-  }
-}
-
-// Client-side
-// On server request:
-const checkpoint = log.createCheckpoint()
-sendToServer(checkpoint)
-
-// On receiving checkpoint from server:
-log.addCheckpoint(checkpoint)
-```
-
-### Option 2: Server as a Client
-
-The server maintains its own `StateSyncLog` instance and performs checkpointing directly.
-
-**Pros:** Simpler implementation—server controls checkpointing timing.
-**Cons:** Server requires RAM/CPU to maintain the document state.
-
-```ts
-// Server-side
-const serverDoc = new SyncLogDoc()
-const serverLog = createStateSyncLog<State>({
-  syncLogDoc: serverDoc,
-  clientId: "server",
-  retentionWindowMs: 14 * 24 * 60 * 60 * 1000,
-})
-
-// Server syncs with clients via serverDoc.encodeStateAsUpdate() / applyUpdate()
-
-// Server triggers checkpointing directly
-function checkpointOnServer() {
-  const checkpoint = serverLog.createCheckpoint()
-  if (checkpoint) {
-    serverLog.addCheckpoint(checkpoint)
-    // Checkpoint is synced to clients via normal CRDT sync
+  if (board.tasks.some((task) => task.title.trim() === "")) {
+    failValidation("a task needs a title")
   }
 }
 ```
 
-### Checkpointing API
+The state is plain JSON. The rules are one function that gets a state and throws if it is not valid: `failValidation("...")` is `throw new StateSyncLogError("validation", "...")`. An edit that would leave the state invalid is refused.
 
-#### `createCheckpoint(): CheckpointData | null`
-
-Creates a checkpoint without persisting it. Returns `null` if the current epoch has no transactions.
-
-#### `addCheckpoint(checkpoint: CheckpointData): void`
-
-Persists a checkpoint. This prunes covered transactions and advances the epoch.
-
-### Monitoring Statistics
-
-You can monitor the current epoch's statistics to help decide when to trigger checkpointing:
+### `server.ts`
 
 ```ts
-const opsInEpoch = log.getActiveEpochOpsCount()
-const txsInEpoch = log.getActiveEpochTxCount()
-const lastCheckpointTime = log.getLastCheckpointTime()
+import { StateSyncLogStore } from "state-sync-log"
+import { StateSyncLogWebSocketServer } from "state-sync-log/websocket"
+import { WebSocketServer } from "ws"
+
+const store = new StateSyncLogStore() // in memory; docs/07-server.md has the storages that keep the data
+await store.createDoc({
+  docId: "board-1",
+  initialState: { tasks: [], tags: [], settings: { theme: "light" } },
+})
+
+new WebSocketServer({ port: 8080 }).on("connection", (socket) => {
+  // serves the documents this client asks for until the socket closes. Here anyone may edit:
+  // a real server says who may do what with `access` (docs/07-server.md)
+  new StateSyncLogWebSocketServer({ socket, store })
+})
 ```
 
-## Gotchas & Limitations
+The server imports neither `Board` nor `validate`. The initial state is the only time it touches your data, and it stores it as bytes.
 
-1. **Validation must be deterministic:** Your `validate` function must return the same result for the same state input (deterministic). Don't check `Date.now()` or make API calls inside it.
-2. **Not for Text:** Do not use this for collaborative text editing (Google Docs style). Use a dedicated text CRDT library like Y.js for that use case.
+### `client.ts`
+
+The same code for everybody: it runs once in Alice's browser and once in Bob's. `render`,
+`addButton` and `input` stand for your UI.
+
+```ts
+import { draft, isStateSyncLogError, StateSyncLogDoc, update } from "state-sync-log"
+import { StateSyncLogWebSocketClient } from "state-sync-log/websocket"
+import { type Board, validate } from "./board"
+
+const socket = new StateSyncLogWebSocketClient({ url: "ws://localhost:8080" }) // reconnects by itself
+const doc = await StateSyncLogDoc.load<Board>({
+  connection: socket.createConnection("board-1"),
+  validate,
+})
+
+render(doc.getState())
+doc.subscribe((board) => render(board)) // my own edits at once, and everybody else's as they arrive
+
+addButton.onclick = () => {
+  try {
+    update(() => {
+      draft(doc).tasks.push({ id: crypto.randomUUID(), title: input.value, status: "todo" })
+    })
+  } catch (error) {
+    // a blank title breaks the rules right here: nothing changed and nothing was sent
+    if (isStateSyncLogError(error, "validation")) {
+      alert(error.message) // "a task needs a title"
+    } else {
+      throw error
+    }
+  }
+}
+```
+
+### What happens when Alice clicks
+
+1. `update` applies the edit to Alice's state and checks the rules against what she sees. Her `subscribe` listener runs before `update` returns.
+2. The transaction goes to the server, which gives it the next index of the log and pushes it to every socket that has `board-1` open.
+3. Bob's document receives it, checks the rules again on his side, and his listener runs.
+
+If Alice and Bob each move a task into the last free "doing" slot at the same moment, both see their own edit at once. The server orders one before the other. The second one breaks the rule on **every** client, including its author's, where it is undone and reported (`subscribeTxRejected`).
+
+### Without a network
+
+A connection is an interface, and a document does not care what is behind it. When the store is in the same program as the document, `storeDoc.createConnection()` is used as the connection directly: in tests and in demos. A test with two users is one program that plays every part:
+
+```ts
+import { draft, StateSyncLogDoc, StateSyncLogStore, update } from "state-sync-log"
+import { type Board, emptyBoard, validate } from "./board"
+
+const store = new StateSyncLogStore() // in memory
+const storeDoc = await store.createDoc<Board>({ initialState: emptyBoard })
+
+// same program, so no socket: each "user" gets a connection straight from the store
+const alice = await StateSyncLogDoc.load<Board>({
+  connection: storeDoc.createConnection(),
+  validate,
+})
+const bob = await StateSyncLogDoc.load<Board>({
+  connection: storeDoc.createConnection(),
+  validate,
+})
+
+update(() => {
+  draft(alice).tasks.push({ id: "t1", title: "Write the docs", status: "doing" })
+})
+
+alice.getState().tasks.length // 1: Alice sees her edit at once
+bob.getState().tasks.length // 0: it has not travelled yet
+
+await alice.whenSynced() // the store has ordered everything Alice wrote
+// a moment later, when the push arrives:
+bob.getState().tasks[0].title // "Write the docs"
+
+// a script that is done disposes of its documents: one that is left open keeps its timers,
+// and Node waits for them
+alice.dispose()
+bob.dispose()
+```
+
+This one runs as it is, with nothing but Node: put it in a file next to `board.ts` and run it
+(`npx tsx demo.mts`).
+
+## Run it
+
+The repository has this example grown into a shared todo list, with a real server, users,
+permissions and IndexedDB persistence ([apps/websocket-example](https://github.com/xaviergonz/state-sync-log/blob/master/apps/websocket-example)):
+
+```bash
+pnpm install
+pnpm example:server   # http://localhost:8080
+pnpm example:dev      # the page
+```
+
+Open the page, then open the same URL, with its `#hash` (the id of the list), in a second
+window: what one window does shows in the other.
+
+The quick start keeps the documents in memory, so they are gone when the server stops. Keeping
+them (SQLite, creating a document only once, closing cleanly, and local persistence on the
+client) is the last step of [Getting started](https://github.com/xaviergonz/state-sync-log/blob/master/docs/01-getting-started.md#keeping-the-data).
+
+## Where to go next
+
+| To | Read |
+| --- | --- |
+| Edit: `update`, operations, lists by key, sets, sorting | [Editing](https://github.com/xaviergonz/state-sync-log/blob/master/docs/03-editing.md) |
+| Write the rules, and run only the ones an edit touches | [Validation](https://github.com/xaviergonz/state-sync-log/blob/master/docs/04-validation.md) |
+| Show what changed, the status, the edits that were rejected | [Reading the state](https://github.com/xaviergonz/state-sync-log/blob/master/docs/02-reading-state.md), [The life of an edit](https://github.com/xaviergonz/state-sync-log/blob/master/docs/05-life-of-an-edit.md) |
+| Work offline, survive reloads, commit | [Offline, persistence and commits](https://github.com/xaviergonz/state-sync-log/blob/master/docs/06-offline-and-commits.md) |
+| Run the server: permissions, storages, exporting, backups, deleting | [The server](https://github.com/xaviergonz/state-sync-log/blob/master/docs/07-server.md) |
+| Use another transport than WebSocket | [Connections and transports](https://github.com/xaviergonz/state-sync-log/blob/master/docs/08-connections-and-transports.md) |
+| Change the rules or the shape of the state after release | [Versions and migrations](https://github.com/xaviergonz/state-sync-log/blob/master/docs/09-versions.md) |
+| Handle every error and every reason a document stops | [Errors](https://github.com/xaviergonz/state-sync-log/blob/master/docs/10-errors.md) |
+| Store on something other than memory or SQLite | [Your own storage](https://github.com/xaviergonz/state-sync-log/blob/master/docs/11-custom-storage.md) |
+| Undo and redo | [Undo and redo](https://github.com/xaviergonz/state-sync-log/blob/master/docs/12-undo.md) |
+| Show cursors, who is here, "typing…" | [Ephemeral state](https://github.com/xaviergonz/state-sync-log/blob/master/docs/13-ephemeral-state.md) |
+| Bind to MobX or mobx-keystone | [MobX and mobx-keystone](https://github.com/xaviergonz/state-sync-log/blob/master/docs/14-mobx.md) |
+| Use it from React, with Vite | [React and Vite](https://github.com/xaviergonz/state-sync-log/blob/master/docs/15-react.md) |
+
+## Gotchas
+
+1. **Rules must be deterministic.** The same state must give the same answer on every client: no `Date.now()`, no randomness, no network.
+2. **Every client must run the same rules.** Raise `version` when they change: a client with older code then stops with `"versionRequired"` instead of deciding by the old ones.
+3. **A server is required**, and clients are trusted to commit honestly: the server cannot check a snapshot it does not understand. Whoever may edit may commit, so give connections that are not read-only only to clients you trust.
+4. **Not for text typed by several people at once.** [`editText`](https://github.com/xaviergonz/state-sync-log/blob/master/docs/03-editing.md#editing-a-text) sends only what changed in a long text, but two people typing in one field reject each other. For collaborative text editing use a text CRDT.
 
 ## Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md).
+See [CONTRIBUTING.md](https://github.com/xaviergonz/state-sync-log/blob/master/CONTRIBUTING.md).
 
 ## License
 
-MIT. See [LICENSE](./LICENSE).
+MIT. See [LICENSE](https://github.com/xaviergonz/state-sync-log/blob/master/LICENSE).
