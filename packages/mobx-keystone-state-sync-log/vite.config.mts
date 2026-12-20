@@ -1,8 +1,7 @@
 import path from "node:path"
-import dts from "vite-plugin-dts"
 import { configDefaults, defineConfig } from "vitest/config"
 
-const resolvePath = (str: string) => path.resolve(__dirname, str)
+const resolvePath = (str: string) => path.resolve(import.meta.dirname, str)
 
 export default defineConfig({
   build: {
@@ -14,16 +13,8 @@ export default defineConfig({
     },
     sourcemap: true,
     minify: false,
-    rollupOptions: { external: ["mobx", "mobx-keystone", /^state-sync-log(\/.*)?$/] },
+    rolldownOptions: { external: ["mobx", "mobx-keystone", /^state-sync-log(\/.*)?$/] },
   },
-  plugins: [
-    dts({
-      tsconfigPath: resolvePath("./tsconfig.json"),
-      entryRoot: resolvePath("./src"),
-      include: [resolvePath("./src")],
-      outDir: resolvePath("./dist/types"),
-    }),
-  ],
   // tests run against the sources of the library
   test: {
     environment: "node",

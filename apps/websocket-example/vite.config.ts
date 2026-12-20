@@ -2,7 +2,7 @@ import path from "node:path"
 import { defineConfig } from "vitest/config"
 
 // the library is used from its sources, so the example runs without building it first
-const lib = path.resolve(__dirname, "../../packages/state-sync-log/src")
+const lib = path.resolve(import.meta.dirname, "../../packages/state-sync-log/src")
 
 export default defineConfig({
   resolve: {

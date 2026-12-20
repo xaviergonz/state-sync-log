@@ -1,8 +1,7 @@
 import path from "node:path"
 import { defineConfig } from "vite"
-import dts from "vite-plugin-dts"
 
-const resolvePath = (str: string) => path.resolve(__dirname, str)
+const resolvePath = (str: string) => path.resolve(import.meta.dirname, str)
 
 export default defineConfig({
   build: {
@@ -22,14 +21,8 @@ export default defineConfig({
     },
     sourcemap: true,
     minify: false,
-    rollupOptions: {
+    rolldownOptions: {
       external: ["nanoid", /^node:/],
     },
   },
-  plugins: [
-    dts({
-      tsconfigPath: resolvePath("./tsconfig.json"),
-      outDir: resolvePath("./dist/types"),
-    }),
-  ],
 })

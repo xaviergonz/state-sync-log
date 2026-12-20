@@ -40,7 +40,8 @@ for (const reset of [true, false]) {
     connection.setOnline(false)
     await restoreBackup(store, backup, { reset })
     connection.setOnline(true)
-    await expect.poll(() => again).toBeDefined()
+    // without a new generation it is noticed by the retry, which comes after a second
+    await expect.poll(() => again, { timeout: 4_000 }).toBeDefined()
     const next = await (again as Promise<StateSyncLogDoc<State>>)
     await next.whenSynced()
     await settle()

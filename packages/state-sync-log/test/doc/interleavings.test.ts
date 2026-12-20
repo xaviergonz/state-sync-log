@@ -286,7 +286,9 @@ class Session {
 // The three with `maxRuns` stop long before every order (6000 runs are not enough for any of
 // them): they are a sample from the start of the tree, not a proof. The first one is small
 // enough to be gone through whole, and says so.
-describe("every order of a few events", () => {
+// They take about a second each, but several times that when the computer is busy. One that times
+// out goes on behind the next one, with its timers in place of the real ones, and breaks it too.
+describe("every order of a few events", { timeout: 60_000 }, () => {
   // Every client is pushed its own entries too, and with two appends at large the orders are
   // too many to go through. The other client's append is let in first, with two ways for the
   // two of them to be in the log, and every order of what is left is gone through.

@@ -39,7 +39,8 @@
     "quick-build": "tsc",
     "quick-build-tests": "tsc -p test",
     "copy-root-files": "shx cp ../../LICENSE .",
-    "build": "pnpm quick-build && pnpm copy-root-files && shx rm -rf dist && vite build",
+    "build": "pnpm quick-build && pnpm copy-root-files && shx rm -rf dist && vite build && pnpm build-types",
+    "build-types": "tsc --noEmit false --emitDeclarationOnly --rootDir src --declarationDir dist/types --paths null",
     "test": "vitest run"
   },
   "peerDependencies": {
@@ -53,9 +54,8 @@
     "mobx-keystone": "^2.4.3",
     "shx": "^0.4.0",
     "state-sync-log": "workspace:*",
-    "typescript": "^5.9.3",
-    "vite": "^7.2.6",
-    "vite-plugin-dts": "^4.5.4",
-    "vitest": "^4.0.15"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   }
 }

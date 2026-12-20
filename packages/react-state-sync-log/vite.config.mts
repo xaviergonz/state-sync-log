@@ -1,8 +1,7 @@
 import path from "node:path"
-import dts from "vite-plugin-dts"
 import { defineConfig } from "vitest/config"
 
-const resolvePath = (str: string) => path.resolve(__dirname, str)
+const resolvePath = (str: string) => path.resolve(import.meta.dirname, str)
 
 /** The tests run against the sources of the library, and against the React of `reactDir`. */
 export const testConfig = (reactDir: string) => ({
@@ -25,15 +24,7 @@ export default defineConfig({
     },
     sourcemap: true,
     minify: false,
-    rollupOptions: { external: ["react", "state-sync-log"] },
+    rolldownOptions: { external: ["react", "state-sync-log"] },
   },
-  plugins: [
-    dts({
-      tsconfigPath: resolvePath("./tsconfig.json"),
-      entryRoot: resolvePath("./src"),
-      include: [resolvePath("./src")],
-      outDir: resolvePath("./dist/types"),
-    }),
-  ],
   test: testConfig("."),
 })

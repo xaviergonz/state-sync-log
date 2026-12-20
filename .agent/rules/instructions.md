@@ -28,7 +28,7 @@ For the complete design and accepted limits, read [algorithm.md](algorithm.md) a
 ## Tech Stack
 
 - **Language**: TypeScript (strict, shared `tsconfig.base.json`).
-- **Build**: Vite + `vite-plugin-dts` (outputs ESM `.mjs` + CJS `.cjs` + `.d.ts`).
+- **Build**: Vite (outputs ESM `.mjs` + CJS `.cjs`) + `tsc` (outputs `.d.ts`).
 - **Testing**: Vitest.
 - **Lint/Format**: Biome.
 - **Monorepo**: pnpm workspaces + Turborepo.
