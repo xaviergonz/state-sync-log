@@ -18,5 +18,6 @@
     "commandCenter.foreground": "#e7e7e7"
   },
   "peacock.color": "#af1158",
-  "cmake.ignoreCMakeListsMissing": true
+  "cmake.ignoreCMakeListsMissing": true,
+  "js/ts.experimental.useTsgo": true
 }
