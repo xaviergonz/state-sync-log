@@ -1,6 +1,5 @@
 import {
   type AnyModel,
-  type ModelClass,
   applyDelete,
   applyMethodCall,
   applySet,
@@ -17,6 +16,7 @@ import {
   getSnapshotModelTypeAndId,
   isModel,
   isTreeNode,
+  type ModelClass,
   resolvePath,
 } from "mobx-keystone"
 import type {

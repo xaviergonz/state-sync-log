@@ -22,7 +22,10 @@ afterEach(() => {
 const DOC = "doc"
 
 /** A server on a raw channel: what it sends is kept, and messages are sent to it by hand. */
-function serve(store: StateSyncLogProtocolServerStore, access?: (docId: string) => Promise<object>) {
+function serve(
+  store: StateSyncLogProtocolServerStore,
+  access?: (docId: string) => Promise<object>
+) {
   const channel = createLink().server
   const server = new StateSyncLogProtocolServer({ store, access, channel })
   return {

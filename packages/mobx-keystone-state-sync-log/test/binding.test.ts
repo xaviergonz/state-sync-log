@@ -194,7 +194,11 @@ for (const mode of ["validateTree", "validateSnapshot"] as const) {
       const stop = autorun(() => texts.push(bread.text))
 
       update(() => {
-        editText(() => ((draft(alice.doc).todos as { text: string }[])[0]).text).splice(4, 0, "brown ")
+        editText(() => (draft(alice.doc).todos as { text: string }[])[0].text).splice(
+          4,
+          0,
+          "brown "
+        )
       })
       expect(alice.root.todos[0].text).toBe("buy brown bread")
       await alice.doc.whenSynced()
@@ -205,10 +209,10 @@ for (const mode of ["validateTree", "validateSnapshot"] as const) {
       // both edit the text they see: the one the log orders second was made on another text,
       // and goes back
       update(() => {
-        editText(() => ((draft(alice.doc).todos as { text: string }[])[0]).text).set("buy rye bread")
+        editText(() => (draft(alice.doc).todos as { text: string }[])[0].text).set("buy rye bread")
       })
       update(() => {
-        editText(() => ((draft(bob.doc).todos as { text: string }[])[0]).text).set("buy bread rolls")
+        editText(() => (draft(bob.doc).todos as { text: string }[])[0].text).set("buy bread rolls")
       })
       await alice.doc.whenSynced()
       await bob.doc.whenSynced()

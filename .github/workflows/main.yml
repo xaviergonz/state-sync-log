@@ -28,7 +28,7 @@ jobs:
 
       - run: pnpm install
       - run: pnpm typecheck
-      - run: pnpm lint
+      - run: pnpm check
 
   lib-test:
     name: lib-test
