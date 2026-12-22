@@ -14,6 +14,7 @@ import {
   flakyConnection,
   type LoadOptions,
   loadDoc,
+  readOnlyWhile,
   settle,
   writeHistoryOf,
 } from "../utils"
@@ -395,9 +396,18 @@ describe("commits", () => {
   it("becomes a reader when the server refuses its commit", async () => {
     const { storeDoc, open } = await setup()
     const inner = storeDoc.createConnection()
-    const refuse = () => Promise.reject(new StateSyncLogError("unauthorized"))
+    let refused = false
+    const refuse = () => {
+      refused = true
+      return Promise.reject(new StateSyncLogError("unauthorized"))
+    }
     const doc = await loadDoc<State>({
-      connection: { ...inner, commit: refuse, putBlobs: refuse },
+      connection: {
+        ...inner,
+        commit: refuse,
+        putBlobs: refuse,
+        sync: readOnlyWhile(inner.sync, () => refused),
+      },
       autoCommit: { maxEntries: 1, turnDelayMs: { min: 0, max: 0 } },
     })
     add(doc)

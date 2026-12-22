@@ -186,7 +186,7 @@ describe("the local copy is nobody's", () => {
     late.dispose()
   })
 
-  it("keeps the head it has when a later one is taken without holding its state", async () => {
+  it("writes a later head it took in place off the stride, with the state it fetched", async () => {
     const { open, bump, keys, history, storeDoc } = await setup()
     const doc = await open()
     await bump(doc, 10)
@@ -201,9 +201,9 @@ describe("the local copy is nobody's", () => {
     await settle()
     await doc.whenPersisted()
     expect((doc as unknown as { canon: { headVersion: number } }).canon.headVersion).toBe(2)
-    // off the stride and behind this client: there is no state of it to write
-    expect(keys("h/")).toEqual([`h/${history}/1`])
-    expect(keys("e/")).toHaveLength(12)
+    // off the stride and behind this client: its state was fetched to take it, and is written
+    expect(keys("h/")).toEqual([`h/${history}/2`])
+    expect(keys("e/")).toHaveLength(2)
     doc.dispose()
     other.dispose()
     const offline = await open({ online: false })

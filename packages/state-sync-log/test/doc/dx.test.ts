@@ -9,7 +9,14 @@ import {
   StateSyncLogStore,
   update,
 } from "../../src/index"
-import { flakyConnection, loadDoc, MemoryLocalPersistence, recordHeard, settle } from "../utils"
+import {
+  flakyConnection,
+  loadDoc,
+  MemoryLocalPersistence,
+  readOnlyWhile,
+  recordHeard,
+  settle,
+} from "../utils"
 
 type Todo = { id: string; text: string; tags: string[] }
 type Todos = { todos: Todo[] }
@@ -125,9 +132,17 @@ describe("whenDecided", () => {
   it("says so when the tx is discarded, and rejects when the document stops", async () => {
     const { storeDoc } = await setup()
     const inner = storeDoc.createConnection()
-    // the server stops taking what this client writes
+    // the server stops taking what this client writes, and says so in its reads from then on
+    let canEdit = true
     const refused = await loadDoc<Todos>({
-      connection: { ...inner, append: () => Promise.reject(new StateSyncLogError("unauthorized")) },
+      connection: {
+        ...inner,
+        sync: readOnlyWhile(inner.sync, () => !canEdit),
+        append: () => {
+          canEdit = false
+          return Promise.reject(new StateSyncLogError("unauthorized"))
+        },
+      },
     })
     const txId = update(() => {
       draft(refused).todos.push(todo("never sent"))

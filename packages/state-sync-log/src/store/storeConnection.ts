@@ -144,12 +144,11 @@ export function createStoreConnection(
       }
       // Snapshot the entries array before checking and writing so caller mutations cannot race
       const entries = args.entries.slice()
-      if (
-        entries.length > MAX_APPEND_ENTRIES ||
-        entries.some((bytes) => bytes.length > store.maxEntryBytes)
-      ) {
-        throw new StateSyncLogError("tooLarge")
+      // an entry larger than the store takes says the largest it takes; too many of them do not
+      if (entries.some((bytes) => bytes.length > store.maxEntryBytes)) {
+        throw new StateSyncLogError("tooLarge", undefined, { maxEntryBytes: store.maxEntryBytes })
       }
+      if (entries.length > MAX_APPEND_ENTRIES) throw new StateSyncLogError("tooLarge")
       let result: StateSyncLogStorageAppendResult
       try {
         result = await storage.append(docId, {
@@ -166,14 +165,13 @@ export function createStoreConnection(
         store.failed(docId, error)
         throw error
       }
-      const { headVersion } = result
-      if (result.kind !== "ok") return result
-      if (result.entries.length > 0) {
+      const { entries: written, receipt, sweptIndex, headVersion } = result
+      if (written.length > 0) {
         // the incarnation the write was taken for, which the storage checked in the same step
         const { incarnation } = args
-        store.notify(docId, { kind: "entries", entries: result.entries, headVersion, incarnation })
+        store.notify(docId, { kind: "entries", entries: written, headVersion, incarnation })
       }
-      return { kind: "ok", receipt: result.receipt, headVersion }
+      return { receipt, sweptIndex, headVersion }
     },
 
     async commit(args) {

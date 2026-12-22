@@ -4,7 +4,11 @@ import type {
   StateSyncLogEphemeralValue,
   StateSyncLogPush,
 } from "../contracts/connection"
-import { isErrorCode, type StateSyncLogErrorCode } from "../contracts/error"
+import {
+  isErrorCode,
+  type StateSyncLogErrorCode,
+  type StateSyncLogStoreHistory,
+} from "../contracts/error"
 import { encodeFrame, frameValue, isEntry, type OpenedFrame, openFrame } from "../encoding/frame"
 import { isBytes } from "../utils/bytes"
 import { isCount } from "../utils/isCount"
@@ -62,6 +66,10 @@ export type ServerWireMessage =
       message?: string
       /** With "versionRequired": the version the document requires, when it is the document. */
       requiredVersion?: number
+      /** With "tooLarge": the largest entry the store takes. */
+      maxEntryBytes?: number
+      /** With "historyMismatch": the history the store is on. */
+      history?: StateSyncLogStoreHistory
     }
   | { type: "push"; docId: string; push: StateSyncLogPush }
   /**
@@ -87,7 +95,13 @@ export type ServerWireMessage =
    * will not come. A subscribe that is taken is not answered. Not a push: it is not counted as
    * one.
    */
-  | { type: "refused"; docId: string; attempt: number; code: StateSyncLogErrorCode }
+  | {
+      type: "refused"
+      docId: string
+      attempt: number
+      code: StateSyncLogErrorCode
+      message?: string
+    }
   /**
    * A push of the ephemeral state of the document, for the join of the session `sessionId`. Not
    * a push of the document: it is not counted as one.
@@ -113,7 +127,7 @@ export type WireMessage =
  * a side can always tell the other that it does not speak its protocol: the frame, and the first
  * elements of a request (`[REQUEST, id]`) and of an error (`[ERROR, id, code, message]`).
  */
-export const PROTOCOL = 19
+export const PROTOCOL = 21
 
 const REQUEST = 0
 const RESULT = 1
@@ -150,14 +164,21 @@ export function encodeMessage(message: SentWireMessage): Uint8Array {
       return encodeProtocolFrame(
         message.value === undefined ? [RESULT, message.id] : [RESULT, message.id, message.value]
       )
-    case "error":
-      return encodeProtocolFrame(
-        message.requiredVersion !== undefined
-          ? [ERROR, message.id, message.code, message.message ?? null, message.requiredVersion]
-          : message.message === undefined
-            ? [ERROR, message.id, message.code]
-            : [ERROR, message.id, message.code, message.message]
-      )
+    case "error": {
+      const { history } = message
+      const frame: unknown[] = [
+        ERROR,
+        message.id,
+        message.code,
+        message.message ?? null,
+        message.requiredVersion ?? null,
+        message.maxEntryBytes ?? null,
+        history === undefined ? null : [history.generation, history.incarnation],
+      ]
+      // what is not said is left out at the end
+      while (frame.length > 3 && frame[frame.length - 1] === null) frame.pop()
+      return encodeProtocolFrame(frame)
+    }
     case "push":
       // the one that is sent the most, without the names of its properties
       return encodeProtocolFrame(
@@ -189,7 +210,13 @@ export function encodeMessage(message: SentWireMessage): Uint8Array {
     case "pong":
       return encodeProtocolFrame("pushCount" in message ? [PONG, message.pushCount] : [PONG])
     case "refused":
-      return encodeProtocolFrame([REFUSED, message.docId, message.attempt, message.code])
+      return encodeProtocolFrame([
+        REFUSED,
+        message.docId,
+        message.attempt,
+        message.code,
+        message.message ?? null,
+      ])
     case "join":
       return encodeProtocolFrame([JOIN, message.docId, message.sessionId])
     case "show":
@@ -276,7 +303,7 @@ export function decodeMessage(frame: unknown): WireMessage | undefined {
       return isId(id) ? { type: "result", id, value } : undefined
     }
     case ERROR: {
-      const [, id, code, message, requiredVersion] = payload
+      const [, id, code, message, requiredVersion, maxEntryBytes, history] = payload
       if (!isId(id) || typeof code !== "string") return undefined
       return {
         type: "error",
@@ -284,6 +311,10 @@ export function decodeMessage(frame: unknown): WireMessage | undefined {
         code: isErrorCode(code) ? code : "unavailable",
         message: typeof message === "string" ? message : undefined,
         ...(isCount(requiredVersion) ? { requiredVersion } : null),
+        ...(isCount(maxEntryBytes, 1) ? { maxEntryBytes } : null),
+        ...(isStoreHistory(history)
+          ? { history: { generation: history[0], incarnation: history[1] } }
+          : null),
       }
     }
     case PUSH: {
@@ -312,9 +343,15 @@ export function decodeMessage(frame: unknown): WireMessage | undefined {
       return { type: "unsubscribe", docId }
     }
     case REFUSED: {
-      const [, docId, attempt, code] = payload
+      const [, docId, attempt, code, message] = payload
       if (typeof docId !== "string" || !isId(attempt) || typeof code !== "string") return undefined
-      return { type: "refused", docId, attempt, code: isErrorCode(code) ? code : "unavailable" }
+      return {
+        type: "refused",
+        docId,
+        attempt,
+        code: isErrorCode(code) ? code : "unavailable",
+        message: typeof message === "string" ? message : undefined,
+      }
     }
     case JOIN: {
       const [, docId, sessionId] = payload
@@ -421,4 +458,14 @@ function isPush(value: unknown): value is StateSyncLogPush {
     default:
       return false
   }
+}
+
+/** A history in an error: `[generation, incarnation]`, the incarnation null for no document. */
+function isStoreHistory(value: unknown): value is [string, string | null] {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "string" &&
+    (typeof value[1] === "string" || value[1] === null)
+  )
 }

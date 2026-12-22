@@ -215,9 +215,11 @@ The boundary between the document and the mirror:
   accepts or vetoes. A transaction whose operations fail against the JSON never reaches it.
 - **The mirror gets resolved operations**: positional `set`, `delete` and `splice` only. A
   [`text`](./03-editing.md#editing-a-text) edit arrives as the `set` of the whole new string.
-- **Order within a batch**: `revert` for each pending edit of this client, last first; `apply`
-  for each transaction received; `apply` again for the pending ones that are still alive. All
-  inside `batch`, and before `subscribe` listeners are called.
+- **Order within a batch**: `revert` for each pending edit of this client that the mirror was
+  applied, last first; `apply` for each transaction received; `apply` again for the pending
+  ones that are still alive. All inside `batch`, and before `subscribe` listeners are called.
+  An edit that is not shown ([`hiddenTxs`](./02-reading-state.md#hiddentxs-is-there-saved-work-that-is-not-shown-yet))
+  is neither applied nor reverted until it is shown.
 - **No `emit` from inside these functions.** What the mirror wants to write back, it emits from
   a `subscribe` listener.
 - **The decision must depend only on `previous`, `candidate` and the operations**, as with

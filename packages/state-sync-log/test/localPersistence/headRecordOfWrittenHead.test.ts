@@ -14,6 +14,7 @@ it("writes a head with what its record said last, whatever a later head without 
       throw new Error(`unexpected fault: ${fault.kind}`)
     },
     disposed: () => false,
+    fenced: () => false,
   })
   const record = (text: string) => new TextEncoder().encode(text)
 

@@ -240,7 +240,8 @@ export type StateSyncLogTxDecision =
   | { kind: "accepted" }
   /**
    * It was decided while this client was away and a snapshot already covers it: the log that
-   * told whether it was accepted is gone. What it left, if anything, is in `getState()`.
+   * told whether it was accepted is gone. What it left, if anything, is in `getState()`. Or
+   * another tab on the same local copy discarded it as "expired", and its hook was told.
    */
   | { kind: "unknown" }
   | {

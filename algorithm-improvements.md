@@ -162,7 +162,7 @@ Las cifras son de un asesor, con arrays; con objetos no se midió.
 **El problema hoy**
 
 Un head dice qué estado resulta, pero no qué transacciones de las que cubre fueron rechazadas.
-Las entradas del log que lo decían se borran con el commit. Primer límite de la sección 11.
+Las entradas del log que lo decían se borran con el commit. Es el límite "Outcomes after bootstrap" de la sección 11.
 
 ```txt
 Ana edita sin conexión: tx 5 ("marcar tarea 7 como hecha").
@@ -171,7 +171,7 @@ antes de que Ana lea su entrada.
 Mientras está fuera, otro cliente hace commit y el log se poda.
 Ana vuelve y hace bootstrap desde el head nuevo, que ya cubre su tx 5.
 
-await tx.whenDecided()   // { state: "unknown" }
+await tx.whenDecided()   // { kind: "unknown" }
 ```
 
 Ana sabe que su tx llegó (el recibo del store lo dice), pero no si se aplicó o se rechazó: la
@@ -188,10 +188,10 @@ que publica el head. `sync` la devuelve junto al recibo.
 commit { through: 128, ..., rejected: [ ["ana-s3", 5, validation] ] }
 
 Ana vuelve: sync -> recibo { seq: 5, index: 97 } + rechazados [5]
-await tx.whenDecided()   // { state: "rejected", ... }
+await tx.whenDecided()   // { kind: "rejected", ... }
 
 Y si el 5 no está en la lista y el recibo lo cubre:
-await tx.whenDecided()   // { state: "accepted" }
+await tx.whenDecided()   // { kind: "accepted" }
 ```
 
 Dos piezas para que nunca mienta:
@@ -199,7 +199,7 @@ Dos piezas para que nunca mienta:
 - **Tope por fila** (por ejemplo, 64 rechazos) con un límite inferior `outcomesFrom`: el `seq`
   más bajo cuyo resultado la fila conserva exacto. Por debajo, `unknown`.
 - **Sin fila no hay recibo, y sin recibo un tx nunca se da por aplicado.** Es el camino que ya
-  existe en `src/doc/outbox.ts:368-378`.
+  existe en `hasLanded` y `setNoReceipt` de `src/doc/outbox.ts`.
 
 **Pros**
 

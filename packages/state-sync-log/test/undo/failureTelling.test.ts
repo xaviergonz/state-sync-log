@@ -47,9 +47,9 @@ it("an undo and the redo after it that fail together are told at once, and both 
   expect(failures.map(({ direction }) => direction)).toEqual(["undo", "redo"])
   expect(undo.undoStack.length + undo.redoStack.length).toBe(1)
   const revisable = insideOf(ana.doc).outbox.pending.filter((one) => one.revisable)
-  expect(revisable.map((one) => [one.revisable?.fixed, one.tx.ops.length])).toEqual([
-    [true, 0],
-    [true, 0],
+  expect(revisable.map((one) => [one.revisable?.stage.kind, one.tx.ops.length])).toEqual([
+    ["fixed", 0],
+    ["fixed", 0],
   ])
 })
 

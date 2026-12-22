@@ -175,6 +175,10 @@ await bob.commit() // the snapshot now covers Alice's edit, whatever was decided
 await tx.whenDecided() // { kind: "unknown" }
 ```
 
+It is also what an edit resolves as when another tab of the same browser discarded it as
+`"expired"` while this one was offline, and later edits of this one got in: the
+`beforeDiscardLocalChanges` of that other tab was told.
+
 Treat both as feedback for the user, never as the only way to learn what the state is: that is
 `getState()`.
 

@@ -63,7 +63,8 @@ for (const [how, replace] of replacements) {
     expect(await connection.getBlobs(["uploaded"])).toEqual([null])
     // and the same calls, for the one there is now, are taken
     const current = await writeHistoryOf(now)
-    expect(await connection.append({ ...append, ...current })).toMatchObject({ kind: "ok" })
+    const taken = await connection.append({ ...append, ...current })
+    expect(taken.receipt).toMatchObject({ seq: append.firstSeq })
     await connection.putBlobs({ ...current, blobs })
     expect(await connection.getBlobs(["uploaded"])).toEqual([bytes(2)])
     store.dispose()

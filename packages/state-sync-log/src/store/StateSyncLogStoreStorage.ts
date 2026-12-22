@@ -1,5 +1,6 @@
 import type {
   StateSyncLogAppendArgs,
+  StateSyncLogAppendResult,
   StateSyncLogBlob,
   StateSyncLogBlobKey,
   StateSyncLogCommitArgs,
@@ -46,11 +47,13 @@ export type StateSyncLogStorageSyncArgs = {
 
 export type StateSyncLogStorageAppendArgs = StateSyncLogAppendArgs & { now: number }
 
-/** What an `append` did. With "ok", `entries` are the ones it appended: maybe none. */
-export type StateSyncLogStorageAppendResult =
-  | { kind: "ok"; entries: StateSyncLogEntry[]; receipt: StateSyncLogReceipt; headVersion: number }
-  | { kind: "outOfSequence"; receipt: StateSyncLogReceipt; headVersion: number }
-  | { kind: "expired"; sweptIndex: number; headVersion: number }
+/**
+ * What an `append` did: the entries it appended (maybe none), and what the document has of the
+ * session afterwards (`StateSyncLogAppendResult`).
+ */
+export type StateSyncLogStorageAppendResult = StateSyncLogAppendResult & {
+  entries: StateSyncLogEntry[]
+}
 
 /** What `putBlobs` puts, for which history of the document, and until when it keeps them. */
 export type StateSyncLogStoragePutBlobsArgs = StateSyncLogPutBlobsArgs & { expiresAt: number }

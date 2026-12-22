@@ -130,7 +130,6 @@ it("the store refuses an append and a commit that are for another generation", a
 
   // and takes the ones for the generation it is of
   expect(await connection.append(await appendArgs(store, entries))).toMatchObject({
-    kind: "ok",
     receipt: { seq: 1, index: 2 },
   })
 })

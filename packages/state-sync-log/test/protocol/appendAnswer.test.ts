@@ -162,7 +162,7 @@ describe("the entries of an append are pushed to whoever wrote them too", () => 
     )
     await flush()
 
-    expect(answer).toEqual({ kind: "ok", receipt: { seq: 6, index: 3 }, headVersion: 1 })
+    expect(answer).toEqual({ receipt: { seq: 6, index: 3 }, sweptIndex: 0, headVersion: 1 })
     expect(theirs).toEqual([
       {
         kind: "entries",
@@ -303,27 +303,6 @@ describe("the entries of an append are pushed to whoever wrote them too", () => 
     expect(sibling).toEqual(minePushes)
   })
 
-  it("an answer that cannot be read makes the document read the log", async () => {
-    const { storeDoc } = await createStoreDoc()
-    const { connection, count } = counted(storeDoc.createConnection())
-    const doc = await load({
-      ...connection,
-      // a server of other code: no index in its answer
-      append: async (args) => {
-        await connection.append(args)
-        return {} as Awaited<ReturnType<StateSyncLogConnection["append"]>>
-      },
-    })
-    const before = count.reads
-    update(() => {
-      draft(doc).a = 1
-    })
-    await settle()
-    expect(doc.getSyncedState()).toEqual({ a: 1, b: 0 })
-    expect(doc.getStatus().pendingTxs).toBe(0)
-    expect(count.reads).toBe(before + 1)
-  })
-
   it("two documents on one channel both end with what either writes", async () => {
     const { store, storeDoc } = await createStoreDoc()
     const { client } = channelClient(store)
@@ -372,9 +351,9 @@ describe("the entries of an append are pushed to whoever wrote them too", () => 
       ...connection,
       append: async (entries) => {
         const answer = await connection.append(entries)
-        if (answer.kind !== "ok") throw new Error("refused")
-        const { kind, receipt, headVersion } = answer
-        return { kind, receipt: { seq: receipt.seq, index: receipt.index }, headVersion }
+        const { receipt, sweptIndex, headVersion } = answer
+        if (receipt === null) throw new Error("refused")
+        return { receipt: { seq: receipt.seq, index: receipt.index }, sweptIndex, headVersion }
       },
     })
     const before = count.reads
@@ -549,7 +528,8 @@ describe("the entries of an append are pushed to whoever wrote them too", () => 
       draft(doc).a = 1
     })
     await settle()
-    // the connection comes back, to a server that lets this client write
+    // the connection is lost, and comes back to a server that lets this client write
+    for (const listener of [...listeners]) listener({ kind: "disconnected" })
     for (const listener of [...listeners]) listener({ kind: "behind" })
     await settle()
     update(() => {
@@ -617,7 +597,7 @@ describe("the entries of an append are pushed to whoever wrote them too", () => 
     const answer = await mine.append(await appendArgs(store, again, undefined, as))
     await flush()
 
-    expect(answer).toEqual({ kind: "ok", receipt: { seq: 4, index: 4 }, headVersion: 1 })
+    expect(answer).toEqual({ receipt: { seq: 4, index: 4 }, sweptIndex: 0, headVersion: 1 })
     // only the ones the log did not have, each with its number, and without their bytes
     const rest = {
       kind: "entries",
@@ -647,8 +627,8 @@ describe("the entries of an append are pushed to whoever wrote them too", () => 
     await flush()
     const pushes = listen(mine)
     expect(await mine.append(await appendArgs(store, entries, undefined, as))).toEqual({
-      kind: "ok",
       receipt: { seq: 2, index: 2 },
+      sweptIndex: 0,
       headVersion: 1,
     })
     await flush()
@@ -680,7 +660,7 @@ describe("the entries of an append are pushed to whoever wrote them too", () => 
       await mine.append(
         await appendArgs(store, [entryOf(10, 3)], undefined, { client: "me", firstSeq: 3 })
       )
-    ).toEqual({ kind: "outOfSequence", receipt: { seq: 1, index: 1 }, headVersion: 1 })
+    ).toEqual({ receipt: { seq: 1, index: 1 }, sweptIndex: 0, headVersion: 1 })
 
     // the store forgets who wrote long ago when a commit comes
     clock.now += 1000
@@ -696,7 +676,7 @@ describe("the entries of an append are pushed to whoever wrote them too", () => 
           baseIndex: 0,
         })
       )
-    ).toEqual({ kind: "expired", sweptIndex: 1, headVersion })
+    ).toEqual({ receipt: null, sweptIndex: 1, headVersion })
     await flush()
     // nothing of either got in
     expect(pushes.flatMap((push) => (push.kind === "entries" ? push.entries : []))).toHaveLength(1)

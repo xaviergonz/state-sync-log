@@ -97,9 +97,9 @@ await second.whenSynced() // the edit of the previous session has been sent
 ```
 
 There is one case in which unsent work is not shown at once: a session left edits behind,
-and a newer document was saved to the local copy without the server having said whether it
-has them (by another tab that did not know of them). The load cannot tell whether that document already holds those edits, so it keeps
-them out of the state until the first sync, and says how many there are in
+and another tab, which did not show them, saved a newer document to the local copy. The load
+cannot tell whether that document already holds those edits, so it keeps them out of the state
+until the first sync, and says how many there are in
 [`getStatus().hiddenTxs`](./02-reading-state.md#hiddentxs-is-there-saved-work-that-is-not-shown-yet).
 
 | Adapter | Entry | For |

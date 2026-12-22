@@ -11,8 +11,8 @@ import {
   type StateSyncLogSyncArgs,
   type StateSyncLogTouchBlobsArgs,
 } from "../contracts/connection"
-import { StateSyncLogError } from "../contracts/error"
-import { checkIncarnation } from "../store/storageRules"
+import { StateSyncLogError, type StateSyncLogErrorCode } from "../contracts/error"
+import { checkIncarnation, OTHER_INCARNATION } from "../store/storageRules"
 import { callLogging } from "../utils/callLogging"
 import type { StateSyncLogMessageChannel } from "./channel"
 import {
@@ -97,6 +97,15 @@ const MAX_DOC_ID_LENGTH = 1024
 const MAX_CALLS_IN_COURSE = 1000
 const MIN_UNSENT_ANSWER_BYTES = 64 * 1024 * 1024
 
+/** What a call or a subscribe that is not taken is answered with. */
+type Refusal = { code: StateSyncLogErrorCode; message?: string }
+
+const ID_TOO_LONG: Refusal = { code: "tooLarge", message: "the id of the document is too long" }
+const CHANNEL_FULL: Refusal = {
+  code: "unavailable",
+  message: `the client has ${MAX_DOCS} documents in use on this channel already`,
+}
+
 /**
  * The encoded pieces of each push, shared across servers in the process and keyed by
  * `${maxMessageBytes}\0${docId}` so heterogeneous clients do not evict each other's cache.
@@ -111,8 +120,6 @@ type ServedDoc = {
   calls: number
   /** The entries of its appends in course, by the id of the call. */
   appending?: Map<number, unknown[]>
-  /** The client subscribed to it at some point: it is let go once the client is done with it. */
-  subscribed: boolean
 }
 
 /** What could not be sent to a join while the client lagged: the latest of each thing. */
@@ -152,9 +159,11 @@ export class StateSyncLogProtocolServer {
   private callsInCourse = 0
   /** The pushes, and the echoes that stand for one, that were sent on the channel. */
   private pushCount = 0
-  private laggingTimer: ReturnType<typeof setInterval> | undefined
-  /** The documents that lost entries while the client was lagging: only while it lags. */
-  private laggingDocIds: Set<string> | undefined
+  /**
+   * While the client has more queued than it may: the poll that waits for its queue to go down,
+   * and the documents that lost pushes meanwhile.
+   */
+  private lagging: { timer: ReturnType<typeof setInterval>; docIds: Set<string> } | null = null
   private readonly docs = new Map<string, ServedDoc>()
   /** The documents whose pushes the client wants. */
   private readonly wanted = new Set<string>()
@@ -165,9 +174,10 @@ export class StateSyncLogProtocolServer {
   /** The sessions joined through this channel, by `joinKey`. */
   private readonly joins = new Map<string, ServedJoin>()
   private silenceTimer: ReturnType<typeof setInterval> | undefined
-  /** Something came from the client since the last check. */
-  private heard = false
-  /** Checks in a row that heard nothing. */
+  /**
+   * Checks in a row that heard nothing from the client. Something that comes sets it to -1:
+   * the next check counts from there, and finds it 0.
+   */
   private silentChecks = 0
 
   constructor(options: StateSyncLogProtocolServerOptions) {
@@ -179,7 +189,7 @@ export class StateSyncLogProtocolServer {
 
     this.unsubscribeFromChannel = this.channel.onMessage((received) => {
       if (this.stopped) return
-      this.heard = true
+      this.silentChecks = -1
       const bytes = this.joiner.take(received)
       if (bytes === undefined) return
       const message = decodeMessage(bytes)
@@ -187,7 +197,7 @@ export class StateSyncLogProtocolServer {
         case "request": {
           const refusal = this.refusalOf(message.docId)
           if (refusal !== null) {
-            this.send({ type: "error", id: message.id, code: refusal })
+            this.send({ type: "error", id: message.id, ...refusal })
             break
           }
           this.callsInCourse++
@@ -203,25 +213,26 @@ export class StateSyncLogProtocolServer {
           if (message.type === "subscribe") {
             // an id stays wanted once its entry is let go of or `access` refuses it: the
             // wanted ones count too
-            if (
-              (!this.wanted.has(docId) && this.wanted.size >= MAX_DOCS) ||
-              (!doc && !this.ensureDocSlot(docId))
-            ) {
+            const refusal =
+              this.noRoomFor(docId) ??
+              (this.wanted.size >= MAX_DOCS && !this.wanted.has(docId) ? CHANNEL_FULL : null)
+            if (refusal !== null) {
               // No room. The client is told, or it would take for live a document whose
               // pushes never come. Sent here, so before the answer to any call that came
               // after the subscribe; and not as a push, which could wait in the lagging queue
               // and would be counted
-              this.send({ type: "refused", docId, attempt: message.attempt, code: "tooLarge" })
+              this.send({ type: "refused", docId, attempt: message.attempt, ...refusal })
               break
             }
             this.wanted.add(docId)
-            const subscribing = doc ?? this.docOf(docId)
-            subscribing.subscribed = true
+            if (!doc) this.docOf(docId)
           } else {
             this.wanted.delete(docId)
             // its entry may have been let go of already, with a `behind` still waiting for
             // the client to catch up: it is for nobody now
             this.clearLaggingDoc(docId)
+            // one not subscribed to yet (it is still being opened) is let go of at once
+            if (doc) this.release(docId, doc)
           }
           if (doc) void this.syncSubscription(docId, doc)
           break
@@ -290,22 +301,13 @@ export class StateSyncLogProtocolServer {
     }
   }
 
-  /** Ensures there is room to track `docId`, evicting one idle doc if at capacity. */
-  private ensureDocSlot(docId: string): boolean {
-    if (this.docs.has(docId)) return true
-    if (docId.length > MAX_DOC_ID_LENGTH) return false
-    if (this.docs.size < MAX_DOCS) return true
-    return this.evictIdleDoc()
-  }
-
-  private evictIdleDoc(): boolean {
-    for (const [idleDocId, doc] of this.docs) {
-      if (this.idle(idleDocId, doc)) {
-        this.docs.delete(idleDocId)
-        return true
-      }
-    }
-    return false
+  /**
+   * Why `docId` cannot be tracked, if it cannot. A document is let go of as soon as it is idle,
+   * so a channel that is full may have room later.
+   */
+  private noRoomFor(docId: string): Refusal | null {
+    if (docId.length > MAX_DOC_ID_LENGTH) return ID_TOO_LONG
+    return this.docs.has(docId) || this.docs.size < MAX_DOCS ? null : CHANNEL_FULL
   }
 
   /** Neither subscribed to, nor wanted, nor joined, nor with a call in course. */
@@ -324,23 +326,22 @@ export class StateSyncLogProtocolServer {
   }
 
   /**
-   * Lets go of a document the client subscribed to and is done with. One that was only called
-   * is kept so `access` is not asked for each call, until its place is needed.
+   * Lets go of a document the client is done with: `access` is asked again at the next call. A
+   * document a client loads subscribes before its first call, so it stays for all its life.
    */
   private release(docId: string, doc: ServedDoc): void {
-    if (doc.subscribed && this.docs.get(docId) === doc && this.idle(docId, doc)) {
+    if (this.docs.get(docId) === doc && this.idle(docId, doc)) {
       this.docs.delete(docId)
     }
   }
 
   /** The error a call is answered with instead of being made, if any. */
-  private refusalOf(docId: string): "tooLarge" | "unavailable" | null {
+  private refusalOf(docId: string): Refusal | null {
+    const refusal = this.noRoomFor(docId)
+    if (refusal !== null) return refusal
     const answersCap = Math.max(MIN_UNSENT_ANSWER_BYTES, 64 * this.maxUnsentBytes)
-    if (this.callsInCourse >= MAX_CALLS_IN_COURSE || this.overCap(answersCap)) {
-      return "unavailable"
-    }
-    if (!this.ensureDocSlot(docId)) return "tooLarge"
-    return null
+    const full = this.callsInCourse >= MAX_CALLS_IN_COURSE || this.overCap(answersCap)
+    return full ? { code: "unavailable" } : null
   }
 
   private overCap(cap = this.maxUnsentBytes): boolean {
@@ -352,17 +353,16 @@ export class StateSyncLogProtocolServer {
   }
 
   private stopLagging(): void {
-    if (this.laggingTimer === undefined) return
-    clearInterval(this.laggingTimer)
-    this.laggingTimer = undefined
-    this.laggingDocIds = undefined
+    if (this.lagging === null) return
+    clearInterval(this.lagging.timer)
+    this.lagging = null
     for (const join of this.joins.values()) join.unsent = null
   }
 
   private clearLaggingDoc(docId: string): void {
-    if (!this.laggingDocIds) return
-    this.laggingDocIds.delete(docId)
-    if (this.laggingDocIds.size === 0 && !this.hasUnsent()) this.stopLagging()
+    if (this.lagging === null) return
+    this.lagging.docIds.delete(docId)
+    if (this.lagging.docIds.size === 0 && !this.hasUnsent()) this.stopLagging()
   }
 
   private hasUnsent(): boolean {
@@ -371,14 +371,13 @@ export class StateSyncLogProtocolServer {
   }
 
   /**
-   * The client has more queued than it may: what comes is kept (`laggingDocIds`, `unsent`) and
-   * sent once its queue goes down.
+   * The client has more queued than it may, from now on: what comes is kept (`lagging.docIds`,
+   * `unsent`) and sent once its queue goes down.
    */
   private startLagging(): void {
-    if (this.laggingTimer !== undefined) return
-    this.laggingTimer = setInterval(() => {
+    const docIds = new Set<string>()
+    const timer = setInterval(() => {
       if (this.overCap()) return
-      const docIds = [...(this.laggingDocIds ?? [])]
       const joins = [...this.joins.values()].flatMap((join) =>
         join.unsent === null ? [] : [{ join, unsent: join.unsent }]
       )
@@ -393,6 +392,7 @@ export class StateSyncLogProtocolServer {
         }
       }
     }, LAGGING_POLL_MS)
+    this.lagging = { timer, docIds }
   }
 
   /** A push of the document `doc` serves. */
@@ -413,10 +413,9 @@ export class StateSyncLogProtocolServer {
     if (this.stopped) return
     if (push.kind === "deleted") this.clearLaggingDoc(docId)
     if (push.kind === "entries" || push.kind === "head" || push.kind === "behind") {
-      if (this.laggingTimer === undefined && this.overCap()) this.startLagging()
-      if (this.laggingTimer !== undefined) {
-        this.laggingDocIds ??= new Set()
-        this.laggingDocIds.add(docId)
+      if (this.lagging === null && this.overCap()) this.startLagging()
+      if (this.lagging !== null) {
+        this.lagging.docIds.add(docId)
         return
       }
     }
@@ -514,7 +513,6 @@ export class StateSyncLogProtocolServer {
     if (!doc) {
       const served: ServedDoc = {
         calls: 0,
-        subscribed: this.wanted.has(docId),
         opened: this.openDoc(docId).catch((error: unknown) => {
           // a failure that is not a refusal says nothing of what it was
           const refused = error instanceof StateSyncLogError && error.code !== "unavailable"
@@ -566,7 +564,7 @@ export class StateSyncLogProtocolServer {
     let join = this.joins.get(key)
     if (join === undefined && this.joins.size >= MAX_DOCS) return
     // also for one joined before: its document may have been refused, and have no slot
-    if (!this.ensureDocSlot(docId)) return
+    if (this.noRoomFor(docId) !== null) return
     if (join === undefined) {
       join = {
         key,
@@ -672,14 +670,8 @@ export class StateSyncLogProtocolServer {
 
   private startSilenceChecks(): void {
     if (this.silenceTimer !== undefined || this.stopped) return
-    this.heard = false
     this.silentChecks = 0
     this.silenceTimer = setInterval(() => {
-      if (this.heard) {
-        this.heard = false
-        this.silentChecks = 0
-        return
-      }
       if (++this.silentChecks < SILENT_CHECKS) return
       // as if the channel had closed: the sessions are lost. The next ping of the client, if it
       // is still at this channel, joins them again
@@ -703,8 +695,8 @@ export class StateSyncLogProtocolServer {
       }
       return
     }
-    if (this.laggingTimer === undefined && this.overCap()) this.startLagging()
-    if (this.laggingTimer === undefined) {
+    if (this.lagging === null && this.overCap()) this.startLagging()
+    if (this.lagging === null) {
       this.sendEphemeral(join, push)
       return
     }
@@ -784,8 +776,9 @@ export class StateSyncLogProtocolServer {
     if (attempt < SYNC_ATTEMPTS) {
       // its entry was let go of, and another document may have taken its place since: the
       // call is checked for room as when it arrived
-      if (!this.ensureDocSlot(request.docId)) {
-        this.send({ type: "error", id: request.id, code: "tooLarge" })
+      const refusal = this.noRoomFor(request.docId)
+      if (refusal !== null) {
+        this.send({ type: "error", id: request.id, ...refusal })
         return
       }
       return this.answer(request, attempt + 1)
@@ -825,8 +818,16 @@ export class StateSyncLogProtocolServer {
         // a sync of another document than the one the entry was opened for is asked again
         if (error.code === "historyMismatch" && method === "sync") return true
         const message = error.message === error.code ? undefined : error.message
-        const { requiredVersion } = error
-        this.send({ type: "error", id, code: error.code, message, requiredVersion })
+        const { requiredVersion, maxEntryBytes, history } = error
+        this.send({
+          type: "error",
+          id,
+          code: error.code,
+          message,
+          requiredVersion,
+          maxEntryBytes,
+          history,
+        })
       } else {
         this.send({ type: "error", id, code: "unavailable" })
       }
@@ -839,8 +840,7 @@ export class StateSyncLogProtocolServer {
   }
 }
 
-const mismatch = () =>
-  new StateSyncLogError("historyMismatch", "the document is of another incarnation")
+const mismatch = () => new StateSyncLogError("historyMismatch", OTHER_INCARNATION)
 
 /**
  * The connection of an entry, bound to the document that was under its id when the entry was

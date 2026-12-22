@@ -57,10 +57,7 @@ describe("Phase 5 store hardening regressions", () => {
       release()
 
       const res = await pending
-      expect(res.kind).toBe("ok")
-      if (res.kind === "ok") {
-        expect(res.receipt).toEqual({ seq: 1, index: 1 })
-      }
+      expect(res.receipt).toEqual({ seq: 1, index: 1 })
       const after = await conn.sync({
         version: 1,
         write: false,

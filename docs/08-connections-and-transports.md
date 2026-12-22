@@ -383,11 +383,12 @@ channel that stays up. `heartbeatMs: 0` turns both off.
 A channel takes [1000 documents in use at a time](./07-server.md#fixed-limits). The client
 asks for the pushes of a document when its first listener subscribes, and each time it asks
 it says which attempt it is (a number). A server end that has no room for it answers that
-attempt with a refusal, with the code `"tooLarge"`; one that takes it answers nothing. The
-client end then:
+attempt with a refusal, with the code `"unavailable"` (`"tooLarge"` for an id over the limit of
+its length) and a message that says why; one that takes it answers nothing. The client end
+then:
 
-- fails the `sync` calls of that document that are waiting for their answer with
-  `"tooLarge"`: a `load` in course rejects with it;
+- fails the `sync` calls of that document that are waiting for their answer with that code and
+  message: a `load` in course rejects with it, unless there is a local copy to load;
 - gives a `"disconnected"` push to the listeners of the document: a document that was loaded
   stops being live, and reads again after a while, as after any disconnection;
 - asks again with the next `sync` of that document (the retry of a document that was loaded,
@@ -456,6 +457,7 @@ interface StateSyncLogConnection {
   // have the first ones only (one at least): the caller asks again for the rest
   getBlobs(keys: StateSyncLogBlobKey[]): Promise<(Uint8Array | null)[]>
 
+  // does not throw because the server cannot be reached: the `sync` that comes next says so
   subscribe(listener: (push: StateSyncLogPush) => void): () => void
 
   // joins the ephemeral state of the document as `sessionId`, until `leave`, also across
@@ -515,15 +517,15 @@ type StateSyncLogEntry = {
 // log, at `index` or before
 type StateSyncLogReceipt = { seq: number; index: number }
 
-type StateSyncLogAppendResult =
-  // every transaction of the call is in the log, once: the ones that were not there were
-  // appended, and the ones that were are skipped
-  | { kind: "ok"; receipt: StateSyncLogReceipt; headVersion: number }
-  // one before `firstSeq` is missing: nothing was written
-  | { kind: "outOfSequence"; receipt: StateSyncLogReceipt; headVersion: number }
-  // the store knows nothing of the session, and has forgotten one that wrote after
-  // `baseIndex`: nothing was written
-  | { kind: "expired"; sweptIndex: number; headVersion: number }
+// what the log has of the session once the call is done, as a `sync` would say it. The
+// transactions it did not have were appended, in order, and the ones it had are skipped; it
+// appends none when one before `firstSeq` is missing (the receipt is behind the call), nor when
+// it knows nothing of the session and has forgotten one that wrote after `baseIndex` (no receipt)
+type StateSyncLogAppendResult = {
+  receipt: StateSyncLogReceipt | null // null: the store knows nothing of the session
+  sweptIndex: number
+  headVersion: number
+}
 type StateSyncLogCommitArgs = StateSyncLogHistory & {
   version: number
   expectedHeadVersion: number
@@ -601,9 +603,25 @@ protocol servers stacked where the front one decides are not supported. The rule
 - **Bytes are opaque.** Carry them as they are. A head is not bytes: it is the handful of
   fields above, which the store keeps and compares.
 - **Failures are `StateSyncLogError`s.** `"unavailable"` means "try again later" and is the only one
-  the document retries later. `"historyMismatch"` means "read now": the document reads at once.
-  `"unauthorized"`, `"notFound"`, `"tooLarge"`, `"missingBlob"`, `"invalidValue"` and
-  `"versionRequired"` are answers.
+  the document retries later. `"unauthorized"`, `"notFound"`, `"tooLarge"`, `"missingBlob"`,
+  `"invalidValue"`, `"versionRequired"` and `"historyMismatch"` are answers, and three of them
+  say what the document is missing:
+  - `"historyMismatch"` says the history the store is on (`error.history`: its generation, and
+    the incarnation of the document under the id, null for none), when it knows it. A document
+    that is told another history than its own ends at once, as when a `sync` says it; one that
+    is told none (a protocol server that refuses a write for another document than the one it
+    asked `access` for) waits and reads again, as after `"unavailable"`.
+  - `"tooLarge"` for an `append` with an entry larger than the store takes says the largest it
+    takes (`error.maxEntryBytes`), the same limit its `sync`s say from then on. The document
+    takes it and reads, and the transactions that do not fit are handed to the application. A
+    refusal that says no limit (one for the number of entries of the call), or one by which
+    every entry of the call fits, stops it. A connection whose refusals say a lower limit than
+    its reads makes the document send the entry and read again in a loop, with no wait between
+    the two: each read puts the limit back.
+  - `"unauthorized"` for a write: from then on the `sync`s of that connection say `readOnly:
+    true`. The document reads again at once, and the read says what it may do: a connection that
+    refuses writes while its reads say it may write makes it write and read again in a loop,
+    with no wait between the two.
 - **The connection never retries a call.** The document does. Repeating an `append` whose answer
   was lost is safe: the store skips the transactions it already has, and answers with the same
   receipt.
@@ -613,15 +631,14 @@ protocol servers stacked where the front one decides are not supported. The rule
   and the incarnation of the document); `putBlobs` and `touchBlobs` say the history. The store
   takes a write only from the version the document requires: it refuses one of a lower version
   (`"versionRequired"`), one of a higher version (`"unavailable"`), and one for another history
-  (`"historyMismatch"`, so the document reads, and the `sync` it reads with says where things
-  are). So nothing sent for a document that was deleted lands in the one created again under
+  (`"historyMismatch"`, with the history it is on). So nothing sent for a document that was deleted lands in the one created again under
   its id.
 - **A `sync` may say which document it is for.** `expected` is the incarnation of the document
   it is for, and the store checks it in the same step as the read. The protocol server fills it
   in with the document it read under the id before asking `access`, so that what `access`
   decided never reads another one (the blobs it reads, it checks against the document under the
   id once they are read: a document that is another one by then is a `"historyMismatch"`, and
-  the document reads again). A connection that wraps another, in a `store` of your
+  the document reads its head again). A connection that wraps another, in a `store` of your
   own, has to pass `expected` on: one that drops it still works, but its syncs are not bound,
   and may answer for whatever document is under the id when they run.
 - **A document that is being upgraded takes no edit.** While it requires a newer version than
@@ -631,7 +648,12 @@ protocol servers stacked where the front one decides are not supported. The rule
   one of `keep`, or one an earlier head kept (`"missingBlob"` otherwise). A transport has nothing to keep for a connection, and nothing to say again
   when it reconnects: it carries the arguments as they are.
 - **A connection should not outlive its server in silence.** When the server behind it stops,
-  the calls in flight fail and the document gets a `"disconnected"`. The document calls `sync`
+  the calls in flight fail and the document gets a `"disconnected"`, before the `"behind"` of
+  whatever comes back. That push is how the document tells a call of a link that is gone from
+  one of the link there is now: the failure of a call that was in flight when a
+  `"disconnected"` came says nothing of the server, but one that fails after a `"behind"`
+  alone is taken as that server's answer.
+  The document calls `sync`
   again on what comes back, and that answer is how it learns that the store was
   restored from a backup ([The server](./07-server.md#restoring-a-backup)). One that does
   outlive it writes nothing into the history that replaced the one it knew: its writes are

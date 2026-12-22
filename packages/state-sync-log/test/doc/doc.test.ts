@@ -23,6 +23,7 @@ import {
   loadDoc,
   MemoryLocalPersistence,
   readLog,
+  readOnlyWhile,
   recordStops,
   settle,
 } from "../utils"
@@ -330,7 +331,7 @@ describe("StateSyncLogDoc", () => {
     const again = await raw.append(
       await appendArgs(storeDoc, [bytes], undefined, { client, firstSeq: seq })
     )
-    expect(again).toMatchObject({ kind: "ok", receipt: { seq: 1, index: 1 } })
+    expect(again).toMatchObject({ receipt: { seq: 1, index: 1 } })
     await settle()
 
     expect(a.getStatus().uncommittedEntries).toBe(1)
@@ -535,6 +536,7 @@ describe("StateSyncLogDoc", () => {
     let canEdit = true
     const connection: typeof inner = {
       ...inner,
+      sync: readOnlyWhile(inner.sync, () => !canEdit),
       async append(entries) {
         if (!canEdit) throw new StateSyncLogError("unauthorized")
         return inner.append(entries)

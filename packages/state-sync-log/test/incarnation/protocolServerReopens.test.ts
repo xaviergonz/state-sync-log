@@ -86,12 +86,50 @@ it("opens again for a document loaded on the same socket after the one it had wa
   close()
 })
 
-it("tells a subscriber to read, instead of forwarding, what is written to another document", async () => {
+it("subscribes a socket that only called an id through what `access` decides for the document there is then", async () => {
   const { store, opens, client, replace, close } = await setup()
   const connection = client.createConnection("board")
   expect(await connection.sync(head)).toMatchObject({ kind: "ok" })
-  // deleted while the socket is not subscribed: nothing tells it
+  // deleted while the socket is not subscribed: nothing tells it, and nothing of the deleted
+  // one is kept once its call was answered
   await replace()
+  const pushes: StateSyncLogPush[] = []
+  connection.subscribe((push) => pushes.push(push))
+  await settle()
+  expect(opens).toEqual(["rw", "ro"])
+
+  const writer = store.doc("board").createConnection()
+  await writer.append(
+    await appendArgs(store.doc("board"), [new Uint8Array([1])], undefined, { client: "other" })
+  )
+  await settle()
+  expect(pushes.map((push) => push.kind)).toEqual(["entries"])
+  expect(await connection.sync(head)).toMatchObject({ kind: "ok", readOnly: true })
+  expect(opens).toEqual(["rw", "ro"])
+  close()
+})
+
+it("tells a subscriber to read, instead of forwarding, what is written to the document created under the id it opened for another", async () => {
+  // a read of blobs keeps what was opened for the first document while it is replaced
+  const held = Promise.withResolvers<void>()
+  const { store, first, opens, client, replace, close } = await setup((connection, n) =>
+    n > 1
+      ? connection
+      : {
+          ...connection,
+          getBlobs: async (keys) => {
+            await held.promise
+            return connection.getBlobs(keys)
+          },
+        }
+  )
+  const root = (await headOf(first.createConnection())).root
+  const connection = client.createConnection("board")
+  const blobs = connection.getBlobs([root])
+  await settle()
+  expect(opens).toEqual(["rw"])
+  await replace()
+  // subscribed through it once the first document is gone: no `deleted` comes
   const pushes: StateSyncLogPush[] = []
   connection.subscribe((push) => pushes.push(push))
   await settle()
@@ -101,7 +139,6 @@ it("tells a subscriber to read, instead of forwarding, what is written to anothe
     await appendArgs(store.doc("board"), [new Uint8Array([1])], undefined, { client: "other" })
   )
   await settle()
-
   expect(pushes.map((push) => push.kind)).toEqual(["behind"])
   // nothing is decided for the new document until the subscriber reads
   expect(opens).toEqual(["rw"])
@@ -116,6 +153,8 @@ it("tells a subscriber to read, instead of forwarding, what is written to anothe
   )
   await settle()
   expect(pushes.map((push) => push.kind)).toEqual(["behind", "entries"])
+  held.resolve()
+  await expect(blobs).rejects.toMatchObject({ code: "historyMismatch" })
   close()
 })
 
@@ -185,7 +224,8 @@ it("opens again after a write is refused for the history it was made for", async
   const append = connection.append(stale)
   await expect(append).rejects.toMatchObject({ code: "historyMismatch" })
   expect(await connection.sync(head)).toMatchObject({ kind: "ok", readOnly: true })
-  expect(opens).toEqual(["rw", "ro"])
+  // a socket that only calls has `access` asked at each call: each is for the new document
+  expect(opens).toEqual(["rw", "ro", "ro"])
   close()
 })
 
@@ -214,7 +254,9 @@ it("asks a read again when its answer is of another document, also once the id w
   expect(await connection.sync(head)).toMatchObject({ kind: "ok", readOnly: true })
   held.resolve()
   expect(await slow).toMatchObject({ kind: "ok", readOnly: true })
-  expect(opens).toEqual(["rw", "ro"])
+  // the slow read is asked again through the entry the other read opened, which is let go of
+  // once it is answered: a third `access`, for the new document too
+  expect(opens).toEqual(["rw", "ro", "ro"])
   close()
 })
 

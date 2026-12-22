@@ -208,15 +208,15 @@ export class StateSyncLogSqliteStoreStorage implements StateSyncLogStoreStorage 
       const row = s.selectDoc.get(docId) as DocRow | undefined
       const doc = checkHistory(storedGeneration(s), row, args)
       const { client } = args
-      const plan = planAppend(storedOf(doc), args, writerOf(s, docId, client))
-      if ("answer" in plan) return plan.answer
-      const { entries, receipt } = plan
+      const answer = planAppend(storedOf(doc), args, writerOf(s, docId, client))
+      const { entries, receipt } = answer
+      if (receipt === null || entries.length === 0) return answer
       for (const entry of entries) {
         s.insertEntry.run(docId, entry.index, client, entry.seq, entry.bytes)
       }
       s.updateTip.run(receipt.index, docId)
       s.setWriter.run(docId, client, receipt.seq, receipt.index, args.now)
-      return { kind: "ok", entries, receipt, headVersion: doc.head_version }
+      return answer
     })
   }
 

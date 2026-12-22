@@ -159,9 +159,11 @@ export class StateSyncLogStore {
    */
   readonly inDoubt = new Map<string, { suppressed: boolean }>()
   private storedGeneration: Promise<string> | null = null
-  private sweepTimer: ReturnType<typeof setTimeout> | null = null
-  /** Something that expires was written after the timer was set: one more sweep is owed. */
-  private sweepOwed = false
+  /**
+   * The timer of the next sweep, while there is one. `owed`: something that expires was written
+   * after it was set, and one more sweep is owed after it.
+   */
+  private sweep: { timer: ReturnType<typeof setTimeout>; owed: boolean } | null = null
   private disposed = false
 
   constructor(options: StateSyncLogStoreOptions = {}) {
@@ -195,8 +197,8 @@ export class StateSyncLogStore {
    */
   dispose(): void {
     this.disposed = true
-    if (this.sweepTimer !== null) clearTimeout(this.sweepTimer)
-    this.sweepTimer = null
+    if (this.sweep !== null) clearTimeout(this.sweep.timer)
+    this.sweep = null
   }
 
   /** Fails with "alreadyExists" if there is already a document with that id. */
@@ -318,32 +320,31 @@ export class StateSyncLogStore {
    */
   blobsWillExpire(): void {
     if (this.disposed) return
-    if (this.sweepTimer !== null) {
-      this.sweepOwed = true
+    if (this.sweep !== null) {
+      this.sweep.owed = true
       return
     }
-    this.sweepOwed = false
-    this.armSweepTimer(this.blobGraceMs + BLOB_SWEEP_MARGIN_MS)
+    this.sweep = { timer: this.sweepIn(this.blobGraceMs + BLOB_SWEEP_MARGIN_MS), owed: false }
   }
 
-  private armSweepTimer(remainingMs: number): void {
-    if (this.disposed) return
+  private sweepIn(remainingMs: number): ReturnType<typeof setTimeout> {
     const delay = Math.min(remainingMs, MAX_TIMER_MS)
     const leftAfter = remainingMs - delay
     const timer = setTimeout(async () => {
-      if (this.disposed) return
+      const { sweep } = this
+      // disposed of
+      if (sweep === null) return
       if (leftAfter > 0) {
-        this.sweepTimer = null
-        this.armSweepTimer(leftAfter)
+        sweep.timer = this.sweepIn(leftAfter)
         return
       }
       const swept = await this.sweepBlobs(this.now())
-      this.sweepTimer = null
-      if (this.sweepOwed || !swept) this.blobsWillExpire()
+      this.sweep = null
+      if (sweep.owed || !swept) this.blobsWillExpire()
     }, delay)
     // it does not keep a Node process running by itself
     ;(timer as { unref?: () => void }).unref?.()
-    this.sweepTimer = timer
+    return timer
   }
 
   /** @internal */

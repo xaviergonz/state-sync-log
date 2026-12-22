@@ -8,14 +8,13 @@ import {
   type StateSyncLogHead,
   type StateSyncLogHistory,
   type StateSyncLogPush,
-  type StateSyncLogReceipt,
   type StateSyncLogSyncArgs,
   type StateSyncLogSyncResult,
   type StoreLimits,
   storeLimitsOf,
   withoutDefaults,
 } from "../contracts/connection"
-import { newerCodeRequired, StateSyncLogError } from "../contracts/error"
+import { isStateSyncLogError, newerCodeRequired, StateSyncLogError } from "../contracts/error"
 import type { StateSyncLogJSONValue } from "../contracts/json"
 import { assembleChunksSync, chunkFromBytes, isChunkMissing } from "../encoding/chunkAssembly"
 import { indexLocalChunks } from "../encoding/chunks"
@@ -27,7 +26,7 @@ import { sameBytes } from "../utils/bytes"
 import { callLogging } from "../utils/callLogging"
 import { noteWholeRead } from "../validation/reads"
 import { trackedValidatorOf } from "../validation/trackedValidator"
-import { type Adopted, Canon, type OwnCommit } from "./canon"
+import { type Adopted, Canon } from "./canon"
 import { Commits } from "./commits"
 import { ChunksDriver, DiskDriver, Inputs, type Outcome } from "./drivers"
 import { Leftovers } from "./leftovers"
@@ -39,7 +38,6 @@ import {
   encodeLocalHead,
   historyOf,
   type LocalData,
-  type LocalHeadReceipts,
   localHistory,
   StampClock,
 } from "./localRecords"
@@ -49,6 +47,7 @@ import {
   Outbox,
   type PendingTx,
   type RevisableTx,
+  type SaidOfAuthors,
   toDiscardInfo,
   txIdOf,
 } from "./outbox"
@@ -83,7 +82,6 @@ const COMMIT_TRIES = 8
 
 type Timer = ReturnType<typeof setTimeout>
 type SyncOk = Extract<StateSyncLogSyncResult, { kind: "ok" }>
-type LoadedHead = { info: StateSyncLogHead; state: StateSyncLogJSONValue }
 
 /** Somebody waiting for the txs emitted up to `order` to be decided. */
 type DecidedWaiter = {
@@ -93,36 +91,64 @@ type DecidedWaiter = {
   reject(error: StateSyncLogError): void
 }
 
-type HeadRetry = {
-  /** How many heads could not be read, one after another. */
-  attempts: number
-  /** The chunks read so far, which are not asked for twice. */
-  fetched: Map<string, unknown>
-  /** The head whose chunks were missing, of which history (`localHistory`), and how it failed. */
-  failed: { history: string; version: number; error: unknown }
-}
-
-/** A read of the log to its tip, with what comes before and after it. One at a time. */
+/**
+ * A read of the log to its tip, with what comes before and after it. One at a time: a read
+ * whose answers may be void is not marked, it is replaced (`read`), and what comes for it is
+ * dropped because it is not the read in course any more.
+ */
 type Reading = {
   kind: "reading"
   /**
-   * "live": the answer is taken and with the tip the document is up to date.
-   * "again": taken, and the log is asked for once more.
-   * "restart": void (a push said what it cannot know), and the log is asked for again.
+   * More was asked for while it ran: its answer is taken, and the log is asked for once more
+   * before the document is up to date.
    */
-  next: "live" | "again" | "restart"
-  /** Set when chunks of a head were retired mid-read; cleared once a head is read. */
-  headRetry: HeadRetry | null
+  again: boolean
+  /** How many heads in a row could not be read: their chunks were gone, or refused. */
+  headAttempts: number
+  /** It is to start from the head: the log is asked for from there until one is downloaded. */
+  fromHead: boolean
+  /**
+   * The chunks of a head that came already: neither this read nor the next asks for them again,
+   * unless they may be wrong (`assembleChunks` takes those out).
+   */
+  fetched: Map<string, unknown>
+  /** The load, while this read is it (the first read is), until it is done. */
+  load: Load | null
 }
 
-type SyncPhase = Reading | { kind: "live" } | { kind: "offline"; retry: Timer }
+/**
+ * A load that is not done: with what settles it, once `load` is asked for (null before), and
+ * what the local copy had when nothing could be shown from it, until the store answers.
+ */
+type Load = {
+  settle: ((outcome: Outcome<void>) => void) | null
+  found: LocalData | null
+}
+
+const newReading = (load: Load | null, fetched = new Map<string, unknown>()): Reading => ({
+  kind: "reading",
+  again: false,
+  headAttempts: 0,
+  fromHead: false,
+  fetched,
+  load,
+})
+
+type SyncPhase =
+  | Reading
+  | { kind: "live" }
+  /** With the chunks (`fetched`) of the read that failed, for the next one. */
+  | { kind: "offline"; retry: Timer; fetched: Map<string, unknown> }
 
 /** The append in flight. */
 type Appending<State> = {
   /** The txs it carries, once it has gone. */
   batch: readonly PendingTx<State>[]
-  /** As in a read: what it is answered is of a connection that is gone, or was overtaken. */
-  stale: boolean
+  /**
+   * The connection it went through was lost since (a `disconnected` push, and only that): what
+   * it is answered is not the word of the connection there is now.
+   */
+  lost: boolean
 }
 
 type Running<State> = {
@@ -136,6 +162,11 @@ type Ended = {
   kind: "ended"
   /** What the connection was when it ended: what the status goes on saying. */
   connection: StateSyncLogStatus["connection"]
+  /**
+   * What settles a load this end cut short, until it is told why (`failLoad`): once what the
+   * end hands over is handed, which may be later.
+   */
+  loadSettle: ((outcome: Outcome<void>) => void) | null
 } & ({ stopped: null; disposed: true } | { stopped: StateSyncLogStop; disposed: boolean })
 
 /**
@@ -201,29 +232,23 @@ export class StateSyncLogDoc<State extends object> {
   // --- this session ---
   private readonly outbox = new Outbox<State>()
   private readonly stamps = new StampClock()
-  /**
-   * What the store said of the authors it was asked about in the `sync` answer that brought
-   * the head of that version: it goes to the local copy with that head, and with no other.
-   */
-  private headReceipts: { version: number; receipts: LocalHeadReceipts } | null = null
   /** Canonical plus `pending`. */
   private optimistic!: State
 
   /** What is running, or how it ended. The first read is the load. */
   private life: Running<State> | Ended = {
     kind: "running",
-    sync: { kind: "reading", next: "live", headRetry: null },
+    sync: newReading({ settle: null, found: null }),
     appending: null,
   }
   /** How long the next wait to read again is. */
   private retryMs = FIRST_RETRY_MS
 
   /**
-   * What the server lets this client do: write, only read ("denied"), or only read because an
-   * append or a commit was refused for lack of permission and what is pending has not been
-   * dropped yet ("refused"), which no answer saying otherwise undoes until the log is read.
+   * The server lets this client only read: the last read said so, or a write was refused for
+   * lack of permission after it (the read that follows says so too, by the contract).
    */
-  private permission: "write" | "denied" | "refused" = "write"
+  private denied = false
 
   // --- local persistence & observers ---
   private readonly localCopy: LocalCopy
@@ -232,28 +257,8 @@ export class StateSyncLogDoc<State extends object> {
   private storeLimits = storeLimitsOf({})
   /** Who hears of the ephemeral state of this document (state-sync-log/ephemeral). */
   private ephemeralWatcher: EphemeralWatcher | null = null
-  /** Ending or ended: the ephemeral state says goodbye before the connection is let go of. */
-  private ending = false
-  /** The last append was refused for its size, and the log is read to learn the limit. */
-  private refusedForSize = false
-  /**
-   * A write was refused for another history and no append or commit was taken since (a read
-   * does not count: one that says this history would let the refusals loop). A read follows the
-   * refusal; if it says this history after all, the next such refusal waits to read again, as
-   * after a failure, instead of reading at once forever.
-   */
-  private refusedForHistory = false
   private syncedWaiters: DecidedWaiter[] = []
 
-  /**
-   * Until `load` resolves, with what settles it, until it has. It stays so in a document whose
-   * load failed.
-   */
-  private loading: {
-    settle: ((outcome: Outcome<void>) => void) | null
-    /** What the local copy had when nothing could be shown from it, until the store answers. */
-    found: LocalData | null
-  } | null = { settle: null, found: null }
   /** Whoever waits for the read in course to end. */
   private readonly readWaiters: (() => void)[] = []
   /**
@@ -261,12 +266,6 @@ export class StateSyncLogDoc<State extends object> {
    * was disposed of while its undos wait to be fixed.
    */
   private readonly observers = new Set<TxObserver<State>>()
-  /** The log is being replayed: a view placed again is placed at its end. */
-  private replaying = false
-  /** A revisable tx was given its final ops while the log was replayed. */
-  private revisedInReplay = false
-  /** The revisable txs given their final ops outside a replay, until the view is placed again. */
-  private fixWaiting: Set<RevisableTx> | null = null
 
   private constructor(options: StateSyncLogDocOptions<State>) {
     this.options = options
@@ -279,6 +278,7 @@ export class StateSyncLogDoc<State extends object> {
       history: () => this.localKey as string,
       reportFault: (fault) => this.reportFault(fault),
       disposed: () => this.disposed,
+      fenced: () => this.gone,
       stamp: () => this.stamps.next(),
     })
     this.rules = new Rules(options, options.freezeState)
@@ -298,10 +298,7 @@ export class StateSyncLogDoc<State extends object> {
       ended: () => this.running === null,
       canCommit: () => this.canCommit(),
       isMine: (client) => this.outbox.isMine(client),
-      failed: (error) => this.writeFailed(error),
-      answered: () => {
-        this.refusedForHistory = false
-      },
+      failed: (error, lost) => this.writeFailed(error, lost),
       headVersionIs: (version) => this.noteHeadVersion(version),
       adopted: (how) => this.headAdopted(how),
       catchUp: () => this.catchUp(),
@@ -330,7 +327,7 @@ export class StateSyncLogDoc<State extends object> {
       ephemeral: {
         connection: this.connection,
         limits: () => this.storeLimits,
-        ended: () => this.ending,
+        ended: () => this.ended,
         watch: (watcher) => {
           this.ephemeralWatcher = watcher
         },
@@ -342,8 +339,11 @@ export class StateSyncLogDoc<State extends object> {
    * Reads local persistence and the server, and returns the document as soon as it has a state
    * to show. With a local copy it works without the network; syncing goes on behind. Fails with
    * "notFound" if the document does not exist, with "unavailable" if there is no local copy
-   * and the server does not answer, and with "versionRequired" if the document requires newer
-   * code than this: the error says which version in `requiredVersion`.
+   * and the server does not answer or has no room for another document of this client, with
+   * "tooLarge" if the id is longer than the server takes, with "unauthorized" if the server
+   * refuses this client, with "stopped" if the document was replaced while it loaded, and with
+   * "versionRequired" if it requires newer code than this: the error says which version in
+   * `requiredVersion`, unless it is the library that is too old.
    *
    * It is `loader(options).load()`: `loader` is for whoever needs to hear what happens
    * meanwhile.
@@ -403,18 +403,17 @@ export class StateSyncLogDoc<State extends object> {
   /** The load: the local copy first, and the store when there is nothing to show from it. */
   private startLoad(settle: (outcome: Outcome<void>) => void): void {
     this.input(() => {
-      this.loading = { settle, found: null }
       const { life } = this
-      if (life.kind !== "running" || life.sync.kind !== "reading") {
-        this.failLoad(new StateSyncLogError("stopped", "disposed of while loading"))
+      // disposed of before
+      if (life.kind !== "running" || life.sync.kind !== "reading" || life.sync.load === null) {
+        settle({ error: new StateSyncLogError("stopped", "disposed of while loading") })
         return
       }
       const reading = life.sync
-      // subscribed before reading, so that nothing that lands meanwhile is missed for long
-      this.unsubscribeFromConnection = this.connection.subscribe((push) =>
-        this.input(() => this.onPush(push))
-      )
+      const load = life.sync.load
+      load.settle = settle
       if (!this.options.persistence) {
+        this.subscribeToConnection()
         this.askSync(reading)
         return
       }
@@ -429,37 +428,50 @@ export class StateSyncLogDoc<State extends object> {
             this.reportFault({ kind: "persistence", error })
           }
           this.leftovers.found(local?.histories ?? [])
-          if (local !== null && this.restoreLocal(local)) {
-            if (this.running?.sync !== reading) return
-            this.loadDone()
+          const restored = local !== null && this.restoreLocal(local)
+          if (this.running?.sync !== reading) return
+          if (!restored) load.found = local
+          // subscribed once what the disk had is taken: a push replaces this read with one that
+          // has it all, and the read of the store that follows misses nothing
+          this.subscribeToConnection()
+          if (restored) {
+            this.loadDone(reading)
             this.read()
-            return
+          } else {
+            this.askSync(reading)
           }
-          if (this.loading !== null) this.loading.found = local
-          this.askSync(reading)
         })
       )
     })
   }
 
-  /** There is a state to show: `load` resolves. */
-  private loadDone(): void {
-    const settle = this.loading?.settle
-    this.loading = null
-    settle?.({ value: undefined })
+  /**
+   * Pushes are heard from now on: before any call to the store, so that none is missed for long.
+   * One that comes while something else is handled, as from inside `subscribe`, waits for it.
+   */
+  private subscribeToConnection(): void {
+    const unsubscribe = this.connection.subscribe((push) =>
+      this.inputAfter(() => this.onPush(push))
+    )
+    // disposed of from inside `subscribe`, when there was nothing to release yet
+    if (this.ended) unsubscribe()
+    else this.unsubscribeFromConnection = unsubscribe
   }
 
-  /**
-   * The document is not going to be shown: `load` rejects, once, and the document ends in the
-   * same step if nothing ended it before.
-   */
+  /** There is a state to show: `load` resolves. */
+  private loadDone(reading: Reading): void {
+    const { load } = reading
+    reading.load = null
+    load?.settle?.({ value: undefined })
+  }
+
+  /** The document ended without being shown: `load` rejects, once. */
   private failLoad(error: unknown): void {
-    const { loading } = this
-    if (loading === null || loading.settle === null) return
-    const { settle } = loading
-    loading.settle = null
-    if (!this.ended) this.disposeNow()
-    settle({ error })
+    const { life } = this
+    if (life.kind !== "ended") return
+    const { loadSettle } = life
+    life.loadSettle = null
+    loadSettle?.({ error })
   }
 
   /**
@@ -484,6 +496,11 @@ export class StateSyncLogDoc<State extends object> {
     return this.inputs.handle(run)
   }
 
+  /** `input`, once the one that is being handled ends, if there is one. */
+  private inputAfter(run: () => void): void {
+    this.inputs.after(() => this.input(run))
+  }
+
   private get ended(): boolean {
     return this.life.kind === "ended"
   }
@@ -502,6 +519,15 @@ export class StateSyncLogDoc<State extends object> {
     return this.life.kind === "ended" && this.life.disposed
   }
 
+  /**
+   * It ended because the document was deleted or its history was replaced: nothing more of it
+   * goes to the local copy, and what was going is dropped (`LocalCopy.fence`).
+   */
+  private get gone(): boolean {
+    const reason = this.stopInfo?.reason
+    return reason === "documentDeleted" || reason === "historyReplaced"
+  }
+
   /** The history the document is on, as the keys of the local copy say it. Null until known. */
   private get localKey(): string | null {
     const { history } = this
@@ -513,18 +539,9 @@ export class StateSyncLogDoc<State extends object> {
     return { version: this.version, ...(this.history as StateSyncLogHistory) }
   }
 
-  private get loaded(): boolean {
-    return this.loading === null
-  }
-
   /** There is a state to show: read from the local copy, or from a head of the store. */
   private get hasState(): boolean {
     return this.optimistic !== undefined
-  }
-
-  /** The head this client is registering right now, if it is registering one. */
-  private get ownCommit(): OwnCommit | null {
-    return this.running === null ? null : this.commits.own
   }
 
   /** What the status says of the connection. */
@@ -573,14 +590,9 @@ export class StateSyncLogDoc<State extends object> {
       tx,
       bytes,
       baseIndex: this.canon.cursor,
-      before,
-      after: result.state,
-      resolvedOps,
-      inverseOps,
-      failure: null,
-      unresolved: false,
+      placement: { kind: "applied", before, after: result.state, resolvedOps, inverseOps },
       sent: false,
-      revisable: revisable && { ...revisable, final: null, fixed: false, stamp },
+      revisable: revisable && { ...revisable, stage: { kind: "revising" }, stamp },
     })
     this.persist({
       kind: "outboxAdd",
@@ -772,18 +784,9 @@ export class StateSyncLogDoc<State extends object> {
     this.input(() => this.retryNowAll())
   }
 
-  private voidAnswers(): void {
-    const { running } = this
-    if (running === null) return
-    if (running.sync.kind === "reading") running.sync.next = "restart"
-    if (running.appending !== null) running.appending.stale = true
-  }
-
   private retryNowAll(): void {
     this.localCopy.retryNow()
-    if (this.ended) return
-    this.voidAnswers()
-    this.catchUp()
+    this.read()
   }
 
   /**
@@ -797,9 +800,10 @@ export class StateSyncLogDoc<State extends object> {
     })
   }
 
-  private disposeNow(): void {
+  /** @param loadError What `load` rejects with, if the document was still loading. */
+  private disposeNow(loadError?: unknown): void {
     const { life } = this
-    if (life.kind !== "ended") this.end(null)
+    if (life.kind !== "ended") this.end(null, loadError)
     else if (life.disposed) return
     else life.disposed = true
     this.localCopy.retryNow()
@@ -844,7 +848,7 @@ export class StateSyncLogDoc<State extends object> {
       this.options.readOnly === true
     )
 
-    this.permission = head.readOnly === true ? "denied" : "write"
+    this.denied = head.readOnly === true
     this.storeLimits = storeLimitsOf(head)
     this.optimistic = this.canon.state
     this.rules.reset(this.canon.state)
@@ -869,21 +873,15 @@ export class StateSyncLogDoc<State extends object> {
     this.outbox.hideAhead(inherited, this.canon.cursor)
     const landed = this.outbox.adopt(inherited, this.canon.cursor)
     if (landed.length > 0) this.forgetStored(landed)
-    if (head.receipts) {
-      this.headReceipts = { version: info.headVersion, receipts: head.receipts }
-      const said = new Map(head.receipts.clients)
-      const headLanded = this.outbox.settleLanded(this.canon.cursor, said)
-      if (headLanded.length > 0) this.forgetStored(headLanded)
-      this.outbox.resolveInherited(said, head.receipts.sweptIndex)
-    }
+    // one the head may cover is shown only if the session that wrote the head showed it
     if (head.uncovered) this.outbox.showFromUncovered(head.uncovered)
     this.rebuildOptimistic()
     return true
   }
 
   /** Settles landed pending txs behind `cursor` and removes their disk records. */
-  private settleLanded(receipts?: ReadonlyMap<string, StateSyncLogReceipt | null>): boolean {
-    const landed = this.outbox.settleLanded(this.canon.cursor, receipts)
+  private settleLanded(): boolean {
+    const landed = this.outbox.settleLanded(this.canon.cursor)
     if (landed.length === 0) return false
     this.forgetStored(landed)
     return true
@@ -901,10 +899,7 @@ export class StateSyncLogDoc<State extends object> {
   }
 
   private persist(write: QueuedLocalWrite): void {
-    if (!this.options.persistence) return
-    const reason = this.stopInfo?.reason
-    if (reason === "documentDeleted" || reason === "historyReplaced") return
-    this.localCopy.queue(write)
+    if (this.options.persistence) this.localCopy.queue(write)
   }
 
   /**
@@ -944,73 +939,44 @@ export class StateSyncLogDoc<State extends object> {
 
   /**
    * What gives the final ops of a revisable tx (`DocInternals.fix`): it is fixed where it is
-   * placed next, in a replay at its end, and only then may it be sent.
+   * placed next, and only then may it be sent.
    */
   private fix(txId: string, final: (base: State) => readonly StateSyncLogOp[] | null): void {
     const one = this.outbox.pending.find((pending) => txIdOf(pending.tx) === txId)
     const revisable = one?.revisable
-    if (one === undefined || revisable === undefined || revisable.fixed) return
+    if (one === undefined || revisable === undefined || revisable.stage.kind === "fixed") return
     // the ops come from the manager's plans, encoded at once and never changed: not cloned, as
     // those of `revise` are not
-    revisable.final = final as (base: object) => readonly StateSyncLogOp[] | null
-    if (this.replaying) {
-      this.revisedInReplay = true
-      return
+    revisable.stage = {
+      kind: "fixing",
+      final: final as (base: object) => readonly StateSyncLogOp[] | null,
     }
-    // outside a replay (an outcome told by a head, or the discard of a tx): placed again once
-    // what told it is done with the outbox, on a view rebuilt from the canonical state (the
-    // rules still hold the pending txs), unless what told it placed it already
-    if (this.fixWaiting !== null) {
-      this.fixWaiting.add(revisable)
-      return
-    }
-    const waiting = new Set([revisable])
-    this.fixWaiting = waiting
-    this.inputs.after(() =>
-      this.input(() => {
-        this.fixWaiting = null
-        if (this.ended) return
-        const unplaced = this.outbox.pending.some(
-          (pending) =>
-            pending.revisable && waiting.has(pending.revisable) && !pending.revisable.fixed
-        )
-        if (!unplaced) {
-          this.send()
-          return
-        }
-        try {
-          this.resetView(true)
-        } catch (error) {
-          this.onConnectionError(
-            error instanceof ValidatorFault ? error : new ValidatorFault(error)
-          )
-          return
-        }
-        this.send()
-      })
-    )
+    // placed again once what told it is done with the outbox, on a view rebuilt from the
+    // canonical state (the rules still hold the pending txs), unless something placed it before:
+    // a replay that decided what it inverts places the view again at its end
+    this.inputAfter(() => {
+      if (this.ended) return
+      if (revisable.stage.kind === "fixing" && !this.showAgain()) return
+      this.send()
+    })
   }
 
   private persistHead(state: StateSyncLogJSONValue | null): void {
     const { canon } = this
     const { headChunks } = canon
-    if (!this.options.persistence || headChunks === null) return
+    if (!this.options.persistence) return
     this.persist({
       kind: "head",
       version: canon.headVersion,
       through: canon.through,
-      state:
-        state !== null && headChunks.keys !== null ? { root: state, keys: headChunks.keys } : null,
+      state: state !== null ? { root: state, keys: headChunks.keys } : null,
       bytes: encodeLocalHead({
         codecId: canon.codecId,
         root: headChunks.root,
         version: canon.headCode,
         through: canon.through,
-        ...(this.permission !== "write" ? { readOnly: true } : null),
+        ...(this.denied ? { readOnly: true } : null),
         ...withoutDefaults(this.storeLimits),
-        ...(this.headReceipts?.version === canon.headVersion
-          ? { receipts: this.headReceipts.receipts }
-          : null),
         ...this.outbox.uncoveredFor(canon.through),
       }),
     })
@@ -1018,28 +984,76 @@ export class StateSyncLogDoc<State extends object> {
 
   // --- reading ---------------------------------------------------------------------------------
 
-  private adoptInPlace(info: StateSyncLogHead): boolean {
-    const how = this.canon.adoptInPlace(info, this.ownCommit)
-    if (how === "diverged") this.reportFault({ kind: "divergence", through: info.through })
-    return this.headAdopted(how)
+  /**
+   * A head that is off the stride and behind the cursor, which this client takes in place: its
+   * state is fetched (the chunks this client does not hold) to know its chunks, and nothing this
+   * client holds goes back. If it is gone, the head there is by then is taken in place again,
+   * never by starting from it. If this client took a later one meanwhile (the answer of its own
+   * commit), the answer in hand is of a head before it, and the log is asked for again.
+   */
+  private fetchHead(reading: Reading, info: StateSyncLogHead, answer: SyncOk): void {
+    this.downloadHead(reading, info.root, (state) => {
+      const adopted = this.headAdopted(this.canon.adoptFetched(info, state))
+      if (this.running?.sync !== reading) return
+      if (adopted) this.takeEntries(reading, answer)
+      else this.askSync(reading)
+    })
+  }
+
+  /**
+   * Downloads the state of a head for a read: only the chunks this client does not hold. When a
+   * commit retired some, or the server refused them because the document under the id is another
+   * one now, the log is asked for again, up to `HEAD_READ_ATTEMPTS` heads in a row.
+   */
+  private downloadHead(
+    reading: Reading,
+    root: string,
+    then: (state: StateSyncLogJSONValue) => void
+  ): void {
+    const wanted = () => this.running?.sync === reading
+    const local = this.hasState ? indexLocalChunks(this.canon.held) : undefined
+    this.chunks.download(
+      () => (wanted() ? { root, local, kept: reading.fetched } : null),
+      () => !wanted(),
+      (outcome) =>
+        this.inRead(reading, () => {
+          if (!("error" in outcome)) {
+            reading.headAttempts = 0
+            reading.fromHead = false
+            reading.fetched = new Map()
+            then(outcome.value)
+            return
+          }
+          const { error } = outcome
+          const gone = isChunkMissing(error) || isStateSyncLogError(error, "historyMismatch")
+          if (!gone || ++reading.headAttempts >= HEAD_READ_ATTEMPTS) throw error
+          this.askSync(reading)
+        })
+    )
   }
 
   private headAdopted(how: Adopted): boolean {
     if (how === "no" || how === "diverged") return false
-    if (how.state !== null) this.persistHead(how.state)
+    // the txs this session knows to be in the log behind it leave the disk in the batch that
+    // writes the head, before any application code runs and may end what comes next
+    const settled = this.settleLanded()
+    this.persistHead(how.state)
+    if (settled && !this.showAgain()) return true
     if (how.upgraded) this.send()
     this.statusMayHaveChanged()
     return true
   }
 
-  private startFrom(info: StateSyncLogHead, state: StateSyncLogJSONValue): void {
+  private startFrom(
+    info: StateSyncLogHead,
+    state: StateSyncLogJSONValue,
+    said: SaidOfAuthors
+  ): void {
     const jumped = this.hasState
     this.canon.startFrom(info, state)
 
     this.settleLanded()
     if (jumped) {
-      const said =
-        this.headReceipts?.version === info.headVersion ? this.headReceipts.receipts : null
       this.outbox.hideCovered(
         info.through,
         said,
@@ -1061,6 +1075,17 @@ export class StateSyncLogDoc<State extends object> {
     }
   }
 
+  /** The view is placed again. Returns false if the rules failed on it, which stops the document. */
+  private showAgain(): boolean {
+    try {
+      this.resetView(true)
+      return true
+    } catch (error) {
+      this.onConnectionError(error instanceof ValidatorFault ? error : new ValidatorFault(error))
+      return false
+    }
+  }
+
   private askSync(reading: Reading): void {
     let history: StateSyncLogHistory | null = null
     let clients: string[] = []
@@ -1068,7 +1093,7 @@ export class StateSyncLogDoc<State extends object> {
     this.inputs.call(
       (): StateSyncLogSyncArgs | null => {
         if (this.running?.sync !== reading) return null
-        reading.next = "live"
+        reading.again = false
         history = this.history
         clients = this.outbox.syncClients(MAX_SYNC_CLIENTS)
         const { canon } = this
@@ -1078,7 +1103,7 @@ export class StateSyncLogDoc<State extends object> {
             : null
         // a client that knows its history always says it, so that what it declares raises
         // nothing of another document under the id; 0 and 0 ask from the head of that history
-        const fromHead = !this.hasState || reading.headRetry !== null
+        const fromHead = !this.hasState || reading.fromHead
         const from = fromHead
           ? { headVersion: 0, after: 0 }
           : { headVersion: canon.headVersion, after: canon.cursor }
@@ -1093,15 +1118,7 @@ export class StateSyncLogDoc<State extends object> {
       (args) => this.connection.sync(args),
       (outcome) =>
         this.inRead(reading, () => {
-          if ("error" in outcome) {
-            const { error } = outcome
-            const code = error instanceof StateSyncLogError ? error.code : "unavailable"
-            if (code !== "unavailable" && reading.next === "restart") {
-              this.askSync(reading)
-              return
-            }
-            throw error
-          }
+          if ("error" in outcome) throw outcome.error
           this.onSyncAnswer(reading, outcome.value, history, clients, was)
         })
     )
@@ -1114,10 +1131,6 @@ export class StateSyncLogDoc<State extends object> {
     clients: readonly string[],
     was: Position | null
   ): void {
-    if (reading.next === "restart") {
-      this.askSync(reading)
-      return
-    }
     // a document that is not there has no incarnation
     const store = answer.kind === "notFound" ? null : localHistory(answer)
     if (history === null) {
@@ -1146,9 +1159,9 @@ export class StateSyncLogDoc<State extends object> {
       this.stopForVersion(answer.requiredVersion)
       return
     }
-    const found = this.loading?.found ?? null
-    if (history === null && found !== null && this.loading !== null) {
-      this.loading.found = null
+    const found = reading.load?.found
+    // only the first answer finds no history
+    if (history === null && found) {
       const inherited = this.outbox.inherit(
         found.outboxes,
         store,
@@ -1164,51 +1177,53 @@ export class StateSyncLogDoc<State extends object> {
       return
     }
     this.outbox.sweptTo(answer.sweptIndex)
-    clients.forEach((client, i) => {
-      const receipt = answer.receipts[i] ?? null
-      if (receipt === null) this.outbox.setNoReceipt(client)
-      else this.outbox.noteReceipt(client, receipt)
-    })
-    if (answer.head !== undefined) {
-      this.headReceipts = {
-        version: answer.head.headVersion,
-        receipts: {
-          sweptIndex: this.outbox.sweptIndex,
-          clients: clients.map((client, i) => [client, answer.receipts[i] ?? null]),
-        },
-      }
-    }
+    const said: SaidOfAuthors = new Map(
+      clients.map((client, i) => [client, answer.receipts[i] ?? null])
+    )
+    for (const [client, receipt] of said) this.outbox.noteReceipt(client, receipt)
     if (this.outbox.resolveInherited()) {
       this.resetView(true)
       this.statusMayHaveChanged()
     }
     this.notePermissions(answer)
     if (this.running?.sync !== reading) return
-    if (answer.head === undefined) this.takeEntries(reading, answer)
-    else this.takeHead(reading, answer.head, answer, store as string)
+    if (answer.head === undefined) {
+      this.takeEntries(reading, answer)
+      return
+    }
+    // a head jumped to may cover pending txs: what this answer said of their authors tells
+    this.takeHead(reading, answer.head, answer, said)
   }
 
-  private takeHead(reading: Reading, info: StateSyncLogHead, answer: SyncOk, store: string): void {
-    if (this.hasState) {
-      if (
-        reading.headRetry === null &&
-        this.versionFor(info) === undefined &&
-        this.adoptInPlace(info)
-      ) {
-        reading.headRetry = null
+  private takeHead(
+    reading: Reading,
+    info: StateSyncLogHead,
+    answer: SyncOk,
+    said: SaidOfAuthors
+  ): void {
+    const requires = this.versionFor(info)
+    if (requires !== undefined) {
+      this.stopForVersion(requires)
+      return
+    }
+    if (this.hasState && !reading.fromHead) {
+      const how = this.canon.adoptInPlace(info)
+      if (how === "fetch") {
+        this.fetchHead(reading, info, answer)
+        return
+      }
+      if (how === "diverged") this.reportFault({ kind: "divergence", through: info.through })
+      if (this.headAdopted(how)) {
         if (this.running?.sync === reading) this.takeEntries(reading, answer)
         return
       }
       if (this.running?.sync !== reading) return
     }
-    this.loadHead(reading, store, info, (found) => {
-      if ("requires" in found) {
-        this.stopForVersion(found.requires)
-        return
-      }
-      this.startFrom(found.info, found.state)
+    reading.fromHead = true
+    this.downloadHead(reading, info.root, (state) => {
+      this.startFrom(info, state, said)
       if (this.running?.sync !== reading) return
-      if (answer.entriesAfter === info.through && reading.next !== "restart") {
+      if (answer.entriesAfter === info.through) {
         this.takeEntries(reading, answer)
       } else {
         this.askSync(reading)
@@ -1220,7 +1235,7 @@ export class StateSyncLogDoc<State extends object> {
     const before = this.canon.cursor
     this.processEntries(answer.entries)
     if (this.running?.sync !== reading) return
-    const asked = reading.next !== "live"
+    const asked = reading.again
     if (this.canon.cursor >= answer.lastIndex) {
       if (asked) this.askSync(reading)
       else this.atTip(reading)
@@ -1233,7 +1248,6 @@ export class StateSyncLogDoc<State extends object> {
   }
 
   private atTip(reading: Reading): void {
-    if (this.permission === "refused") this.permission = "denied"
     if (this.settleLanded()) {
       this.resetView(true)
       this.statusMayHaveChanged()
@@ -1241,7 +1255,7 @@ export class StateSyncLogDoc<State extends object> {
     }
     // a hidden tx may be in the log: what the store has of its author is asked before any
     // pending tx is classified
-    if (this.outbox.hasUnknownUnresolved()) {
+    if (this.outbox.hasUnasked()) {
       this.askSync(reading)
       return
     }
@@ -1251,8 +1265,8 @@ export class StateSyncLogDoc<State extends object> {
       () => {},
       () => {
         if (this.running?.sync !== reading) return
-        if (reading.next !== "live") this.askSync(reading)
-        else this.readEnded(reading, undefined)
+        if (reading.again) this.askSync(reading)
+        else this.readDone(reading)
       }
     )
   }
@@ -1262,12 +1276,11 @@ export class StateSyncLogDoc<State extends object> {
     if (this.outbox.pending.length === 0) return
     const reasons = this.outbox.classify(
       this.rules,
-      this.permission === "write",
+      !this.denied,
       this.running?.appending?.batch ?? [],
       this.storeLimits.maxEntryBytes
     )
     if (reasons.size === 0) return
-    if ([...reasons.values()].includes("tooLarge")) this.refusedForSize = false
 
     const own = this.outbox.clientId
     const byReason = new Map<DiscardReason, PendingTx<State>[]>()
@@ -1331,11 +1344,7 @@ export class StateSyncLogDoc<State extends object> {
   }
 
   private tellHistoryReplaced(): void {
-    this.inputs.after(() =>
-      this.input(() => {
-        this.statusMayHaveChanged()
-      })
-    )
+    this.inputAfter(() => this.statusMayHaveChanged())
   }
 
   private onHistoryRegressed(): void {
@@ -1367,96 +1376,55 @@ export class StateSyncLogDoc<State extends object> {
     return head.version > this.version ? head.version : undefined
   }
 
-  private loadHead(
-    reading: Reading,
-    history: string,
-    info: StateSyncLogHead,
-    then: (found: LoadedHead | { requires: number | null }) => void
-  ): void {
-    const requires = this.versionFor(info)
-    if (requires !== undefined) {
-      then({ requires })
-      return
-    }
-    const retry = reading.headRetry
-    if (retry?.failed.history === history && retry.failed.version === info.headVersion) {
-      throw retry.failed.error
-    }
-    const fetched = retry?.fetched ?? new Map<string, unknown>()
-    const local = this.hasState ? indexLocalChunks(this.canon.held) : undefined
-    const wanted = () => this.running?.sync === reading
-    this.chunks.download(
-      () => (wanted() ? { root: info.root, local, kept: fetched } : null),
-      () => !wanted(),
-      (outcome) =>
-        this.inRead(reading, () => {
-          if (!("error" in outcome)) {
-            reading.headRetry = null
-            then({ info, state: outcome.value })
-            return
-          }
-          const { error } = outcome
-          const attempts = (retry?.attempts ?? 0) + 1
-          // a chunk a commit retired, or a read the server refused because the document under the
-          // id is another one now: the head is asked for again
-          const refused = error instanceof StateSyncLogError && error.code === "historyMismatch"
-          if (!(isChunkMissing(error) || refused) || attempts >= HEAD_READ_ATTEMPTS) throw error
-          const failed = { history, version: info.headVersion, error }
-          reading.headRetry = { attempts, fetched, failed }
-          this.askSync(reading)
-        })
-    )
-  }
-
   private isReadOnly(): boolean {
-    return this.options.readOnly === true || this.permission !== "write"
+    return this.options.readOnly === true || this.denied
   }
 
   private notePermissions(info: { readOnly?: boolean } & Partial<StoreLimits>): void {
-    const limits = storeLimitsOf(info)
-    const was = this.storeLimits
-    if (STORE_LIMIT_KEYS.some((key) => limits[key] !== was[key])) {
-      this.storeLimits = limits
-      if (this.hasState) this.persistHead(null)
-      this.ephemeralWatcher?.limitsChanged()
-    }
-    if (this.permission !== "refused") {
-      this.setPermission(info.readOnly === true ? "denied" : "write")
-    }
+    this.noteLimits(storeLimitsOf(info))
+    this.setDenied(info.readOnly === true)
   }
 
-  private setPermission(permission: "write" | "denied" | "refused"): void {
-    const could = this.permission === "write"
-    this.permission = permission
-    if (could === (permission === "write")) return
+  private noteLimits(limits: StoreLimits): void {
+    const was = this.storeLimits
+    if (STORE_LIMIT_KEYS.every((key) => limits[key] === was[key])) return
+    this.storeLimits = limits
+    if (this.hasState) this.persistHead(null)
+    this.ephemeralWatcher?.limitsChanged()
+  }
+
+  private setDenied(denied: boolean): void {
+    if (this.denied === denied) return
+    this.denied = denied
     if (this.hasState) this.persistHead(null)
     this.statusMayHaveChanged()
   }
 
   // --- who reads the log, and when -------------------------------------------------------------
 
+  /** The log is to be read: once more, if a read is in course, whose answers are still good. */
   private catchUp(): void {
-    const { life } = this
-    if (life.kind !== "running") return
-    const { sync } = life
-    switch (sync.kind) {
-      case "reading":
-        if (sync.next === "live") sync.next = "again"
-        return
-      case "offline":
-        clearTimeout(sync.retry)
-        this.read()
-        return
-      case "live":
-        this.read()
-        return
-    }
+    const sync = this.running?.sync
+    if (sync?.kind === "reading") sync.again = true
+    else this.read()
   }
 
+  /**
+   * A new read starts at once. One in course is replaced, and its answers dropped when they
+   * come: what it is answered may be void (pushes may have been lost, the store or the version
+   * required may be another one now). When it is not, `catchUp` lets it go on.
+   */
   private read(): void {
     const { life } = this
     if (life.kind !== "running") return
-    const reading: Reading = { kind: "reading", next: "live", headRetry: null }
+    if (life.sync.kind === "offline") clearTimeout(life.sync.retry)
+    // a read that replaces the one of the load goes on being it, and one that comes after a
+    // download that did not end goes on from its chunks: a large one ends however often it is cut
+    const { sync } = life
+    const reading = newReading(
+      sync.kind === "reading" ? sync.load : null,
+      sync.kind === "live" ? undefined : sync.fetched
+    )
     life.sync = reading
     this.statusMayHaveChanged()
     this.askSync(reading)
@@ -1467,30 +1435,20 @@ export class StateSyncLogDoc<State extends object> {
     try {
       step()
     } catch (error) {
-      this.readEnded(reading, error)
+      this.readFailed(reading, error)
     }
   }
 
-  private readEnded(reading: Reading, error: unknown): void {
+  private readFailed(reading: Reading, error: unknown): void {
     if (this.running?.sync !== reading) return
-    if (!this.loaded) {
-      if (error !== undefined) {
-        if (error instanceof StateSyncLogError && error.code === "notFound") this.onDeleted()
-        else if (error instanceof ValidatorFault) this.onConnectionError(error)
-        else this.failLoad(error)
-        return
-      }
-      this.loadDone()
-    } else if (error !== undefined) {
-      const asked = reading.next !== "live"
-      this.onConnectionError(error)
-      if (asked) this.catchUp()
-      return
-    }
-    if (reading.next !== "live") {
-      this.read()
-      return
-    }
+    const asked = reading.again
+    this.onConnectionError(error)
+    if (asked) this.catchUp()
+  }
+
+  /** The read in course is at the tip, with nothing more asked for. */
+  private readDone(reading: Reading): void {
+    this.loadDone(reading)
     this.retryMs = FIRST_RETRY_MS
     this.becomeLive()
     this.readOver()
@@ -1505,7 +1463,8 @@ export class StateSyncLogDoc<State extends object> {
     if (life.kind !== "running") return
     const retry = setTimeout(() => this.input(() => this.read()), this.retryMs)
     this.retryMs = Math.min(this.retryMs * 2, MAX_RETRY_MS)
-    life.sync = { kind: "offline", retry }
+    const fetched = life.sync.kind === "reading" ? life.sync.fetched : new Map<string, unknown>()
+    life.sync = { kind: "offline", retry, fetched }
     this.statusMayHaveChanged()
   }
 
@@ -1520,20 +1479,12 @@ export class StateSyncLogDoc<State extends object> {
     this.commits.whenLive()
   }
 
-  /**
-   * The document this client holds is not the one under its id: the answer in hand may be of
-   * the other one, and the sync says which one there is, if any.
-   */
-  private otherIncarnation(): void {
-    this.voidAnswers()
-    this.catchUp()
-  }
-
   private onPush(push: StateSyncLogPush): void {
     if (this.ended) return
     if (push.kind === "deleted" && push.incarnation !== this.history?.incarnation) {
-      // of an incarnation this client is not on, or does not know it is on
-      this.otherIncarnation()
+      // of an incarnation this client is not on, or does not know it is on: the read says which
+      // document there is, if any
+      this.read()
       return
     }
     if (
@@ -1541,24 +1492,12 @@ export class StateSyncLogDoc<State extends object> {
       this.history !== null &&
       push.incarnation !== this.history.incarnation
     ) {
-      // written to another document under this id
-      this.otherIncarnation()
+      // written to another document under this id: an answer in hand may be of it
+      this.read()
       return
     }
     if (push.kind === "versionRequired") {
-      if (push.requiredVersion === this.version) return
-      this.voidAnswers()
-      this.catchUp()
-      return
-    }
-    if (!this.hasState) {
-      if (push.kind === "deleted") this.onDeleted()
-      else if (push.kind !== "disconnected") {
-        // the store may be another one now (a backup was restored): the entries of the answer
-        // in hand are shown to nobody before it is asked again
-        if (push.kind === "behind") this.voidAnswers()
-        this.catchUp()
-      }
+      if (push.requiredVersion !== this.version) this.read()
       return
     }
     switch (push.kind) {
@@ -1578,9 +1517,15 @@ export class StateSyncLogDoc<State extends object> {
         this.noteHeadVersion(push.headVersion)
         break
       case "behind":
+        // the store may be another one now (a backup was restored): the entries of an answer in
+        // hand are shown to nobody before it is asked again
         this.retryNowAll()
         break
       case "disconnected":
+        // with nothing to show yet, the calls of the load fail by themselves
+        if (!this.hasState) return
+        if (this.running?.appending) this.running.appending.lost = true
+        this.commits.connectionLost()
         this.onConnectionError(new StateSyncLogError("unavailable"))
         break
       case "deleted":
@@ -1600,21 +1545,19 @@ export class StateSyncLogDoc<State extends object> {
       return
     }
     const code = error instanceof StateSyncLogError ? error.code : "unavailable"
+    const sync = this.running?.sync
     if (code === "notFound") {
       this.onDeleted()
+    } else if (sync?.kind === "reading" && sync.load !== null) {
+      // a load with nothing to show: `load` rejects with it
+      this.disposeNow(error)
     } else if (code === "unauthorized") {
       this.stop({ reason: "unauthorized", error: error as StateSyncLogError })
     } else if (code === "versionRequired") {
       this.stopForVersion((error as StateSyncLogError).requiredVersion ?? null)
-    } else {
-      this.voidAnswers()
-      const sync = this.running?.sync
-      if (sync?.kind === "reading" && !this.loaded) {
-        this.failLoad(error)
-      } else if (sync?.kind === "reading" || sync?.kind === "live") {
-        this.waitToRead()
-        this.readOver()
-      }
+    } else if (sync?.kind === "reading" || sync?.kind === "live") {
+      this.waitToRead()
+      this.readOver()
     }
   }
 
@@ -1656,10 +1599,11 @@ export class StateSyncLogDoc<State extends object> {
       if (view.undone !== null) return
       view.undone = []
       for (let i = this.outbox.pending.length - 1; i >= 0; i--) {
-        const pending = this.outbox.pending[i]
-        if (pending.failure) continue
-        view.undone.push(pending.inverseOps)
-        this.rules.revert(pending.inverseOps, pending.before, pending.after)
+        // only what the mirror was told: one that does not apply was not applied to it
+        const { placement } = this.outbox.pending[i]
+        if (placement.kind !== "applied") continue
+        view.undone.push(placement.inverseOps)
+        this.rules.revert(placement.inverseOps, placement.before, placement.after)
       }
     }
     const reject = (tx: Tx, reason: StateSyncLogTxRejected["reason"], message?: string) => {
@@ -1678,7 +1622,6 @@ export class StateSyncLogDoc<State extends object> {
     }
 
     const { canon, outbox } = this
-    this.revisedInReplay = false
     const replay = () => {
       for (const entry of entries) {
         if (entry.index <= canon.cursor) continue
@@ -1695,22 +1638,20 @@ export class StateSyncLogDoc<State extends object> {
         if (tx !== null) {
           const own = outbox.isMine(tx.client)
           const mine = own ? outbox.findIndex(tx) : -1
-          const first = outbox.pending[0]
+          const placed = mine === 0 && view.undone === null ? outbox.pending[0].placement : null
           // the copy pending here is taken for what the log has only if it is the same bytes:
           // the ops of a revisable tx change, and another session may have sent an older one
           if (
-            mine === 0 &&
-            view.undone === null &&
-            !first.unresolved &&
-            first.failure?.reason !== "outdatedVersion" &&
-            sameBytes(entry.bytes, first.bytes) &&
-            canon.isOn(first.before)
+            placed !== null &&
+            (placed.kind === "applied" || placed.kind === "failed") &&
+            sameBytes(entry.bytes, outbox.pending[0].bytes) &&
+            canon.isOn(placed.before)
           ) {
             const before = canon.state
             outbox.take(0)
-            if (first.failure) reject(tx, first.failure.reason, first.failure.message)
-            else canon.decidedAs(first.after)
-            observe(tx, first.failure === null, before)
+            if (placed.kind === "failed") reject(tx, placed.reason, placed.message)
+            else canon.decidedAs(placed.after)
+            observe(tx, placed.kind === "applied", before)
           } else {
             touchView()
             const before = canon.state
@@ -1719,12 +1660,6 @@ export class StateSyncLogDoc<State extends object> {
             if (!result.ok) reject(tx, result.reason, result.message)
             else if (canon.state !== before) applied.push(result.resolvedOps)
             if (mine >= 0) observe(tx, result.ok, before)
-          }
-          // a revisable tx that what was just decided gave its final ops is placed again, to be
-          // fixed with them
-          if (this.revisedInReplay) {
-            this.revisedInReplay = false
-            touchView()
           }
           if (own) outbox.noteReceipt(tx.client, { seq: tx.seq, index: entry.index })
         }
@@ -1735,16 +1670,16 @@ export class StateSyncLogDoc<State extends object> {
         touchView()
         this.settleLanded()
       }
+      // a revisable tx that what was just decided gave its final ops is placed again, to be
+      // fixed with them
+      if (outbox.hasFixing()) touchView()
       if (view.undone !== null) this.rebuildOptimistic()
     }
 
-    this.replaying = true
     try {
       this.rules.batch(replay)
     } catch (error) {
       fault = error instanceof ValidatorFault ? error : new ValidatorFault(error)
-    } finally {
-      this.replaying = false
     }
     canon.settle()
     return { processed, rejections, undone: view.undone, applied, gap, fault, requires }
@@ -1765,7 +1700,9 @@ export class StateSyncLogDoc<State extends object> {
     this.outbox.settleReplayed(rejections)
     if (undone !== null) {
       const undoneOps = undone
-      const redone = this.outbox.pending.map((pending) => pending.resolvedOps)
+      const redone = this.outbox.pending.map(({ placement }) =>
+        placement.kind === "applied" ? placement.resolvedOps : []
+      )
       this.notify({
         source: "remote",
         rebased: undoneOps.some((ops) => ops.length > 0),
@@ -1798,8 +1735,9 @@ export class StateSyncLogDoc<State extends object> {
               const txId = txIdOf(one.tx)
               const told = observers.filter((observer) => observer.tracks(txId))
               if (told.length === 0) return
-              const applies = one.failure === null && !one.unresolved
-              const before = applies ? this.rules.plain(one.before) : null
+              const { placement } = one
+              const before =
+                placement.kind === "applied" ? this.rules.plain(placement.before) : null
               for (const observer of told) observer.placed(txId, one.tx.ops, before)
             },
           }
@@ -1824,19 +1762,18 @@ export class StateSyncLogDoc<State extends object> {
     if (life.kind !== "running" || life.appending !== null) return
     if (this.connectionState !== "live" || this.isReadOnly()) return
     if (this.outbox.pending.length === 0 || !this.canon.upgraded) return
-    const appending: Appending<State> = { batch: [], stale: false }
+    const appending: Appending<State> = { batch: [], lost: false }
     life.appending = appending
-    let batch: PendingTx<State>[] = []
     this.inputs.call(
       () => {
         const may = this.connectionState === "live" && !this.isReadOnly() && this.canon.upgraded
-        if (this.life === life && may) batch = this.outbox.nextBatch(APPEND_LIMIT, APPEND_BYTES)
+        const batch =
+          this.life === life && may ? this.outbox.nextBatch(APPEND_LIMIT, APPEND_BYTES) : []
         if (batch.length === 0) {
           life.appending = null
           return null
         }
         appending.batch = batch
-        appending.stale = false
         for (const pending of batch) pending.sent = true
         const [first] = batch
         return {
@@ -1848,67 +1785,36 @@ export class StateSyncLogDoc<State extends object> {
         }
       },
       (args) => this.connection.append(args),
-      (outcome) => this.onAppendAnswer(life, appending, batch, outcome)
+      (outcome) => this.onAppendAnswer(life, appending, outcome)
     )
   }
 
   private onAppendAnswer(
     life: Running<State>,
     appending: Appending<State>,
-    batch: PendingTx<State>[],
     answer: Outcome<StateSyncLogAppendResult>
   ): void {
     life.appending = null
+    if (this.ended) return
+    const { batch, lost } = appending
     if ("error" in answer) {
-      const { error } = answer
-      if (this.ended) return
-      const code = error instanceof StateSyncLogError ? error.code : null
-      const { stale } = appending
-      const refused = code !== null && code !== "unavailable"
-      if (stale && (refused || this.running?.sync.kind === "live")) {
-        this.catchUp()
-      } else if (code === "tooLarge" && !this.refusedForSize) {
-        this.refusedForSize = true
-        this.catchUp()
-      } else {
-        this.writeFailed(error)
-      }
+      this.writeFailed(answer.error, lost, batch)
       return
     }
-
-    if (this.ended) return
-    this.refusedForSize = false
-    this.refusedForHistory = false
     const result = answer.value
     this.noteHeadVersion(result.headVersion)
-    const { client } = batch[0].tx
-    if (!isAppendResult(result)) {
-      this.catchUp()
-      this.send()
-      return
-    }
-    if (result.kind === "expired") {
-      this.outbox.setNoReceipt(client)
-      this.outbox.sweptTo(result.sweptIndex)
-      this.catchUp()
-      return
-    }
-    this.outbox.noteReceipt(client, result.receipt)
-    if (result.kind === "outOfSequence") {
-      this.catchUp()
-      return
-    }
-    if (result.receipt.index > this.canon.cursor) {
-      this.catchUp()
-    } else if (this.settleLanded()) {
-      try {
-        this.resetView(true)
-      } catch (error) {
-        this.onConnectionError(error instanceof ValidatorFault ? error : new ValidatorFault(error))
-        return
-      }
+    // what the store has of the author, as a read would say it
+    this.outbox.noteReceipt(batch[0].tx.client, result.receipt)
+    this.outbox.sweptTo(result.sweptIndex)
+    if (this.settleLanded()) {
+      if (!this.showAgain()) return
       this.statusMayHaveChanged()
     }
+    // unless the last one is in the log behind the cursor, and with it the ones before, some are
+    // ahead of the cursor, out of sequence or expired: the read says which (and the tip
+    // classifies them)
+    const last = batch[batch.length - 1].tx
+    if (!this.outbox.hasLanded(last, this.canon.cursor)) this.catchUp()
     this.send()
   }
 
@@ -1926,16 +1832,53 @@ export class StateSyncLogDoc<State extends object> {
     }
   }
 
-  private writeFailed(error: unknown): void {
+  /**
+   * A write failed: an append of `batch`, or a commit.
+   *
+   * @param lost The connection it went through was lost since: its failure is not the word of
+   *   the one there is now. A document that is up to date reads, to learn what became of it, and
+   *   one that is not reads anyway.
+   */
+  private writeFailed(
+    error: unknown,
+    lost: boolean,
+    batch: readonly PendingTx<State>[] = []
+  ): void {
+    if (lost) {
+      if (this.connectionState === "live") this.catchUp()
+      return
+    }
     const code = error instanceof StateSyncLogError ? error.code : "unavailable"
-    if (code === "tooLarge" || code === "invalidValue") {
+    const { maxEntryBytes, history } = error instanceof StateSyncLogError ? error : {}
+    if (
+      code === "tooLarge" &&
+      maxEntryBytes !== undefined &&
+      batch.some(({ bytes }) => bytes.length > maxEntryBytes)
+    ) {
+      // an entry of it is larger than the store takes, whether this client knew the limit by
+      // then or not: the read drops what does not fit at the tip
+      if (maxEntryBytes < this.storeLimits.maxEntryBytes) {
+        this.noteLimits({ ...this.storeLimits, maxEntryBytes })
+      }
+      this.catchUp()
+    } else if (code === "tooLarge" || code === "invalidValue") {
       this.stop({ reason: "refused", error: error as StateSyncLogError })
     } else if (code === "unauthorized") {
-      this.setPermission("refused")
-      this.catchUp()
-    } else if (code === "historyMismatch" && !this.refusedForHistory) {
-      this.refusedForHistory = true
-      this.otherIncarnation()
+      // a read in course may have been answered before the refusal: it is asked again, and the
+      // connection says in it that this client may only read
+      this.setDenied(true)
+      this.read()
+    } else if (code === "historyMismatch" && history !== undefined) {
+      const { generation, incarnation } = history
+      const store = incarnation === null ? null : localHistory({ generation, incarnation })
+      // the store says the history it is on. If it is this one, what refused the write knew an
+      // older one: it is tried again after a read
+      if (store !== this.localKey) this.onHistoryReplaced(store)
+      else this.onConnectionError(error)
+    } else if (code === "versionRequired") {
+      // the version required may have changed since the refusal was made: read again, as on
+      // the push of a version, and the read stops the document if the requirement stands
+      this.read()
     } else {
       this.onConnectionError(error)
     }
@@ -1984,21 +1927,24 @@ export class StateSyncLogDoc<State extends object> {
     })
   }
 
-  private end(stopped: StateSyncLogStop | null): void {
+  private end(
+    stopped: StateSyncLogStop | null,
+    loadError: unknown = new StateSyncLogError("stopped", "disposed of while loading")
+  ): void {
     const { life } = this
     if (life.kind !== "running") return
     if (life.sync.kind === "offline") clearTimeout(life.sync.retry)
     const connection = this.connectionState
+    const loadSettle = life.sync.kind === "reading" ? (life.sync.load?.settle ?? null) : null
+    this.life =
+      stopped === null
+        ? { kind: "ended", connection, loadSettle, stopped, disposed: true }
+        : { kind: "ended", connection, loadSettle, stopped, disposed: false }
     // the ephemeral state says goodbye while the connection is still there
-    this.ending = true
     const watcher = this.ephemeralWatcher
     this.ephemeralWatcher = null
     if (watcher !== null) callLogging(() => watcher.ending())
     this.commits.stop()
-    this.life =
-      stopped === null
-        ? { kind: "ended", connection, stopped, disposed: true }
-        : { kind: "ended", connection, stopped, disposed: false }
     this.unsubscribeFromConnection?.()
     this.unsubscribeFromConnection = null
     const waiters = this.syncedWaiters
@@ -2008,10 +1954,8 @@ export class StateSyncLogDoc<State extends object> {
     const observers = [...this.observers]
     this.observers.clear()
     for (const observer of observers) observer.ended()
-    for (const then of this.readWaiters.splice(0)) then()
-    if (stopped === null) {
-      this.failLoad(new StateSyncLogError("stopped", "disposed of while loading"))
-    }
+    this.readOver()
+    if (stopped === null) this.failLoad(loadError)
   }
 }
 
@@ -2034,16 +1978,4 @@ function isBehind(answer: SyncOk, was: Position): boolean {
   if (answer.lastIndex < was.cursor) return true
   const { head } = answer
   return head !== undefined && (head.headVersion < was.headVersion || head.through < was.through)
-}
-
-/** Whether the answer of an append says what the store has of that author. */
-function isAppendResult(result: StateSyncLogAppendResult): boolean {
-  const { kind, sweptIndex, receipt } = result as {
-    kind?: unknown
-    sweptIndex?: unknown
-    receipt?: Partial<StateSyncLogReceipt> | null
-  }
-  if (kind === "expired") return Number.isSafeInteger(sweptIndex)
-  if (kind !== "ok" && kind !== "outOfSequence") return false
-  return Number.isSafeInteger(receipt?.seq) && Number.isSafeInteger(receipt?.index)
 }

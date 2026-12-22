@@ -138,7 +138,7 @@ it("tells a loaded document to read when another one of the same client meets an
   }
 })
 
-it("answers tooLarge to a sync asked again when another document took its place meanwhile", async () => {
+it("answers unavailable to a sync asked again when another document took its place meanwhile", async () => {
   const store = new StateSyncLogStore()
   await store.createDoc({ docId: "board", initialState: { n: 0 } })
   const link = createLink()
@@ -175,7 +175,7 @@ it("answers tooLarge to a sync asked again when another document took its place 
     expect(await codeOf(board.sync(fromHead))).toBe("no error")
 
     sync.fail = true
-    expect(await codeOf(board.sync(fromHead))).toBe("tooLarge")
+    expect(await codeOf(board.sync(fromHead))).toBe("unavailable")
     const { docs } = server as unknown as { docs: Map<string, unknown> }
     expect(docs.has("extra")).toBe(true)
     expect(docs.size).toBe(1000)

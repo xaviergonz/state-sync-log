@@ -35,9 +35,8 @@ type MemoryDoc = {
   /** The version of the code that made the head. */
   version: number
   through: number
-  /** Entries after `through`, in index order. */
+  /** Entries after `through`, in index order: the last index is `through + entries.length`. */
   entries: StateSyncLogEntry[]
-  lastIndex: number
   requiredVersion: number
   /** What it remembers of each session that wrote: its last tx, where it is and when it was. */
   writers: Map<string, { seq: number; index: number; time: number }>
@@ -78,7 +77,6 @@ export class StateSyncLogMemoryStoreStorage implements StateSyncLogStoreStorage 
       version: args.version,
       through: 0,
       entries: [],
-      lastIndex: 0,
       requiredVersion: args.version,
       writers: new Map(),
       sweptIndex: 0,
@@ -96,13 +94,12 @@ export class StateSyncLogMemoryStoreStorage implements StateSyncLogStoreStorage 
     args: StateSyncLogStorageAppendArgs
   ): Promise<StateSyncLogStorageAppendResult> {
     const doc = checkHistory(this.storedGeneration, this.docs.get(docId), args)
-    const plan = planAppend(storedOf(doc), args, doc.writers.get(args.client))
-    if ("answer" in plan) return plan.answer
-    const { entries, receipt } = plan
+    const answer = planAppend(storedOf(doc), args, doc.writers.get(args.client))
+    const { entries, receipt } = answer
+    if (receipt === null || entries.length === 0) return answer
     for (const entry of entries) doc.entries.push({ ...entry })
-    doc.lastIndex = receipt.index
     doc.writers.set(args.client, { ...receipt, time: args.now })
-    return { kind: "ok", entries, receipt, headVersion: doc.headVersion }
+    return answer
   }
 
   async sync(
@@ -114,7 +111,7 @@ export class StateSyncLogMemoryStoreStorage implements StateSyncLogStoreStorage 
     doc.requiredVersion = requiredVersion
     const { incarnation } = doc
     if (read === null) return { incarnation, requiredVersion, raised, log: null }
-    const { lastIndex } = doc
+    const lastIndex = lastIndexOf(doc)
     const { entriesAfter } = read
     const head = read.withHead ? headInfoOf(doc) : null
     // without awaiting: the head, the entries and the receipts are of one moment
@@ -275,9 +272,13 @@ function headInfoOf(doc: MemoryDoc): StateSyncLogHeadInfo {
     codecId: doc.codecId,
     version: doc.version,
     through: doc.through,
-    lastIndex: doc.lastIndex,
+    lastIndex: lastIndexOf(doc),
     requiredVersion: doc.requiredVersion,
   }
+}
+
+function lastIndexOf(doc: MemoryDoc): number {
+  return doc.through + doc.entries.length
 }
 
 function headOf(doc: MemoryDoc): StateSyncLogStorageHead {

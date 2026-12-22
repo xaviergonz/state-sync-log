@@ -73,6 +73,34 @@ describe("orders of events that broke the document once", () => {
     expect(scheduler.docTimers()).toEqual([])
   })
 
+  it("the answer of an append makes the document read only while what it sent is not in its view", async () => {
+    const { load } = await fixture()
+    const doc = await load()
+
+    // answered before its push: the store has it ahead of the cursor, and the document reads
+    update(() => {
+      draft(doc).n = 1
+    })
+    await scheduler.open("a call append")
+    await scheduler.open("a reply append")
+    expect(await scheduler.has("a call sync")).toBe(true)
+    expect(doc.getStatus()).toMatchObject({ connection: "catchingUp", pendingTxs: 1 })
+    await scheduler.run()
+    expect(doc.getStatus()).toMatchObject({ connection: "live", pendingTxs: 0 })
+
+    // pushed before its answer: the answer finds it landed, and nothing is read
+    update(() => {
+      draft(doc).n = 2
+    })
+    await scheduler.open("a call append")
+    await scheduler.open("a push entries")
+    expect(doc.getStatus().pendingTxs).toBe(0)
+    await scheduler.open("a reply append")
+    expect(await scheduler.has("a call sync")).toBe(false)
+    expect(doc.getStatus()).toMatchObject({ connection: "live", pendingTxs: 0 })
+    expect(doc.getSyncedState()).toEqual({ n: 2 })
+  })
+
   it("the push of a newer version overtakes the answer to the declaration", async () => {
     const { open, load } = await fixture()
     const old = await load()

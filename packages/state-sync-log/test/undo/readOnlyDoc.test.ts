@@ -1,7 +1,7 @@
 import { expect, it } from "vitest"
 import { StateSyncLogError } from "../../src/index"
 import { createUndoManager } from "../../src/undo"
-import { settle } from "../utils"
+import { readOnlyWhile, settle } from "../utils"
 import { twoClients } from "./helpers"
 
 it("while the document is read-only nothing can be undone or redone and the stacks stay as they are", async () => {
@@ -20,9 +20,14 @@ it("while the document is read-only nothing can be undone or redone and the stac
     heard++
   })
 
-  // the server takes the permission away: the next append tells
+  // the server takes the permission away: the next append tells, and the reads say so after it
   const append = ana.line.append
-  ana.line.append = () => Promise.reject(new StateSyncLogError("unauthorized"))
+  let denied = false
+  ana.line.sync = readOnlyWhile(ana.line.sync, () => denied)
+  ana.line.append = () => {
+    denied = true
+    return Promise.reject(new StateSyncLogError("unauthorized"))
+  }
   undo.withoutUndo(() => ana.doc.emit([{ kind: "set", path: ["meta"], key: "x", value: 1 }]))
   await settle()
   expect(ana.doc.getStatus().readOnly).toBe(true)
@@ -42,6 +47,7 @@ it("while the document is read-only nothing can be undone or redone and the stac
   // it comes back
   heard = 0
   ana.line.append = append
+  denied = false
   ana.doc.resync()
   await settle()
   expect(ana.doc.getStatus().readOnly).toBe(false)
@@ -63,14 +69,14 @@ it("a manager subscriber hears when the read-only permission changes, with nothi
     heard.push(undo.canUndo)
   })
   // the permission is taken away by the answer of a read, which changes nothing else
-  const sync = ana.line.sync
-  ana.line.sync = async (args) => ({ ...(await sync(args)), readOnly: true })
+  let denied = true
+  ana.line.sync = readOnlyWhile(ana.line.sync, () => denied)
   ana.doc.resync()
   await settle()
   expect(ana.doc.getStatus().readOnly).toBe(true)
   expect(heard).toEqual([false])
 
-  ana.line.sync = sync
+  denied = false
   ana.doc.resync()
   await settle()
   expect(ana.doc.getStatus().readOnly).toBe(false)

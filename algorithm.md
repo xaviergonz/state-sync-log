@@ -130,8 +130,9 @@ that fails leaves nothing behind. `incarnation` is a random id (below).
 **`append`.** The transactions `firstSeq`, `firstSeq + 1`... of the session `client`. The
 ones the log does not have (Writers, below) are appended at consecutive indexes, all or none,
 made durable, and then pushed to every subscriber, the ones of the connection that appended
-them too. The answer says what became of them (`ok`, `outOfSequence` or `expired`) and the
-head version: enough for an author that missed the push to know that it has to read. A call
+them too. The answer has one shape whatever became of them: what the store has of the
+session after the call (its receipt, or none), `sweptIndex` and the head version, as a `sync`
+would say them: enough for an author that missed the push to know that it has to read. A call
 that is refused writes nothing: for its `version`, or because the document is being upgraded
 ([section 7](#7-versions)), or for its `generation` or its `incarnation` (below).
 
@@ -190,17 +191,18 @@ once, and in the order its author wrote them:
 
 ```txt
 the store remembers the session, with seq as its last tx:
-    firstSeq >  seq + 1     -> "outOfSequence": one before these is missing; nothing written
+    firstSeq >  seq + 1     -> one before these is missing (out of sequence): nothing written
     otherwise               -> the first (seq + 1 - firstSeq) are skipped: the log has them.
-                               The rest are appended                           -> "ok"
+                               The rest are appended
 it does not:
-    baseIndex <  sweptIndex -> "expired": nothing written
-    otherwise               -> all appended, whatever firstSeq is              -> "ok"
+    baseIndex <  sweptIndex -> it cannot tell whether it has them (expired): nothing written
+    otherwise               -> all appended, whatever firstSeq is
 ```
 
-`ok` and `outOfSequence` carry the receipt of the session, `{ seq, index }`, as it is after
-the call; `expired` carries `sweptIndex`. The three are answers, not failures: the call did
-what the log allows. `baseIndex` is the index of the last entry the author had read when it
+Every one is answered `{ receipt, sweptIndex, headVersion }`: the receipt of the session,
+`{ seq, index }`, as it is after the call (null when the store knows nothing of it), and
+`sweptIndex`. They are answers, not failures: the call did what the log allows, and the answer
+says what a `sync` would say of the session, no more. `baseIndex` is the index of the last entry the author had read when it
 wrote the first transaction of the call.
 
 A commit forgets the writers whose `time` is more than the window `W` old (a store setting,
@@ -280,7 +282,9 @@ Covered log entries are deleted as soon as the commit lands. A client whose curs
 Blob deletion is delayed by a grace period (default ten minutes), so a bootstrap in flight
 against the previous head can finish. A bootstrap that still loses a chunk reads the head again
 and fetches only what it lacks: chunks are keyed by hash, so the ones it already downloaded are
-kept and a retry never starts from zero.
+kept and a retry never starts from zero. The exceptions are chunks that may be wrong: the ones
+that name a chunk that is missing are asked for again with it, and all of them when what they
+build does not hash to the root.
 
 > **Why no grace period for the log.** Keeping covered entries a little longer would only let a
 > client that reconnects just after a commit learn the individual outcome of its own
@@ -315,7 +319,7 @@ refusal says which one it is of, so that one that arrives after the client unsub
 subscribed again is not taken for the answer to the new subscribe. A subscribe that is taken
 is not answered. The server end refuses as it reads the subscribe, so the refusal goes before
 the answer to any call sent after it: the client end fails the `sync` calls of that document
-still waiting (a load rejects with "tooLarge"), tells its listeners that the pushes have
+still waiting (a load rejects with "unavailable"), tells its listeners that the pushes have
 stopped (a loaded document is not live), and subscribes again with the next `sync` of the
 document and after a reconnection. The refusal is not a push: it does not wait in the queue of
 a slow subscriber and is not in the count above.
@@ -789,7 +793,8 @@ reads. A receipt only moves forward; a `sync` that says the store knows nothing 
 replaces it with "nothing".
 
 A receipt `{ seq, index }` says that every transaction of the session up to `seq` is in the
-log at `index` or before. Two things follow:
+log at `index` or before (but for the ones another tab handed over as expired,
+[section 11](#11-accepted-limits)). Two things follow:
 
 - **Not sent again.** A pending transaction with a number up to `seq` is in the log: it waits
   to be read, and is not sent.
@@ -837,21 +842,30 @@ before the others, so that each answer settles at least one.
 | --- | --- |
 | `readOnly` | The server does not let this client write. All of them, but the ones of an append still unanswered. |
 | `outdatedVersion` | Written for a shape of the state that the version in force has changed (section 7). Every transaction of that session. |
-| `expired` | The store said it knows nothing of the session (in `sync`, or by answering "expired" to an append), and the first pending transaction of the session has `baseIndex < sweptIndex`. Every transaction of that session. |
+| `expired` | The store said it knows nothing of the session (in `sync`, or with no receipt in the answer of an append), and the first pending transaction of the session has `baseIndex < sweptIndex`. Every transaction of that session. |
 | `outOfSequence` | The first transaction of the session the store does not have is expected at `receipt.seq + 1` (at any number if the store knows nothing of the session), and each next one at the number after. One above the number expected has a gap behind it: an earlier one that is neither in the log nor here (its stored record was lost, or another session that had inherited it had to drop it). That one and the later ones of its session; the ones before the gap are sent. |
 | `tooLarge` | A transaction is larger than the `maxEntryBytes` the store says in its `sync` answer: the limit was lowered after it was written (`emit` throws for one made after). The store would refuse it each time, and the later ones of its session would have a gap behind them. That one and the later ones of its session; the ones before it are sent. Not one the log may already have (it is decided by reading), nor one of an append still unanswered. |
 
-An append the store answers with "outOfSequence" or "expired" tells the client the same
-thing late: it takes the receipt or `sweptIndex` of the answer, reads the log to the tip, and
-classifies again. So does an append refused with "tooLarge": the `sync` of that read brings
-the limit of the store. A second refusal, with no append answered and nothing handed over
-for its size since the first, is a store that refuses what its own limit lets through: the
-client stops (`"refused"`), as it does at once for "invalidValue", and for a "tooLarge" refusal
-of a `commit`, `putBlobs` or `touchBlobs`.
+The answer of an append is taken with one rule, whatever the store did with the call: the
+client notes the receipt (or that there is none) and `sweptIndex`, settles what the receipt
+says is in the log behind its cursor, and reads if a transaction of the call is still pending:
+one ahead of the cursor, out of sequence or expired, which the tip of that read tells apart and
+classifies. An append refused with "tooLarge" for the size of an entry says the largest the
+store takes (`maxEntryBytes`). If an entry of the refused call is above it, the client takes
+that limit when it is below the one it knew (a read may have learned it while the call was on
+its way) and reads, and the tip of that read hands over what does not fit; if every entry of
+the call fits, the store refuses what its own limit lets through, and the client stops
+(`"refused"`), as it does for a "tooLarge" refusal that says no limit (too many entries in one
+call, a `commit`, `putBlobs` or `touchBlobs`) and for "invalidValue".
 
 A `sync` refused as "unauthorized" stops the client (`"unauthorized"`). An `append` or a commit
-refused so makes the client read-only: it reads to the tip, and there its pending transactions
-are handed over as `readOnly`.
+refused so makes the client read-only, and it reads again at once (the read in course, which
+may have been answered before the refusal, is replaced). By the contract, a connection that
+refuses writes says `readOnly: true` in its `sync` answers from then on: the read keeps the
+client read-only, and at its tip the pending transactions are handed over as `readOnly`. The
+same contract makes the limit a "tooLarge" refusal says the one the `sync` answers say. The
+client goes by the read after either refusal, with no wait and nothing counted: a connection
+that breaks the contract makes it write and read again without end.
 
 A session that drops transactions of its own continues under a fresh client id, with its
 sequence at 1. Keeping the old id would leave a hole in its sequence, and everything after it
@@ -965,11 +979,8 @@ A head carries nothing about who wrote what: that is in the writer rows of the s
 swaps the head forgets the writers idle for longer than `W` and raises `sweptIndex`.
 
 To compute `drop`, the client knows the keys of every chunk of the previous head, and drops
-the ones that are not keys of the new trees. It normally has them from having read or written
-that head. One that does not (it adopted a head for an index it was already past) works them out once: it walks that head's trees, taking from
-memory the chunks it holds and fetching only the others, and uses the result only if the head
-is still the same one. It does not go back to the head to do so: the state it shows never
-loses entries it has already applied.
+the ones that are not keys of the new trees. It always has them: it read or wrote that head, or
+fetched its state as it took it in place ([below](#verification)).
 
 **Whose turn.** The Count, Bytes, and Idle triggers fire in every caught-up client at about the
 same moment. When one does, the client that wrote the entry at `through` SHOULD commit at once.
@@ -985,10 +996,7 @@ If the swap is refused because the head version moved, another client committed 
 client reads the new head and carries on; nothing needs to be undone, and chunks it uploaded
 simply expire if unused. If it is refused because a `keep` key is missing, the client uploads
 that chunk again and retries the same commit, twice at most. Either answer carries the head, so
-a client whose commit landed adopts its own head from the answer. A client that took a head without its chunks
-reads them before it commits, to know which ones it may drop; if one is missing, a commit it
-has not heard of yet may have retired it, so it reads the log once for that head, and a second
-miss on the same head is a failure.
+a client whose commit landed adopts its own head from the answer.
 
 > **Why a stride.** Two clients that pick the same `through` produce byte-identical heads and
 > chunks, so a lost race wastes nothing. It also lets other clients check a commit: while
@@ -1014,7 +1022,7 @@ What a client already past `through` does with a new head whose `version` is its
 | Case | Action |
 | --- | --- |
 | Root recorded and equal | Nothing. Its state already is the head's. |
-| No root recorded there (off-stride commit behind the cursor, or a boundary too old) | Nothing. It cannot check, and relies on replay being deterministic. |
+| No root recorded there (off-stride commit behind the cursor, or a boundary too old) | It fetches the head's state (the chunks it does not hold, checked against the root) to know its chunks, and takes it in place: its own state and cursor stay where they are. It cannot check, and relies on replay being deterministic. If a commit retired its chunks meanwhile, the read asks for the head there is then, 4 times at most, and takes it in place too. Any other fetch that fails fails the read, as a lost connection does, and the next read does the same; it never starts again from it. If the client took a later head while it fetched (the answer of its own commit came back), the head fetched is not taken and the read asks again. |
 | Root recorded and different | The `divergence` fault, then restart from the head. |
 
 A head whose `version` is newer than the client's stops it, and one whose `version` is older is the
@@ -1077,7 +1085,10 @@ that hangs, and no wait covers another tab or another instance of the storage ad
 
 A document that is still loading when it is told that it may be behind (the connection came
 back, the store was restored) applies no entry of the answer it has in hand: it asks again
-first, and stops there if the history is another one. So its subscribers are shown nothing
+first, and stops there if the history is another one. It hears pushes only once what its local
+copy has is taken (at once without one): the read that a push would replace is the read of the
+disk then, whose answer, the outbox included, is never dropped, also when the push comes from
+inside `subscribe`. So its subscribers are shown nothing
 of a history that was replaced while it loaded.
 
 A session that was never on the old history has nothing to stop for: one that loads without
@@ -1104,9 +1115,11 @@ the id when it reads, with `"historyReplaced"`: which one it gets depends on tim
 application does the same for both (load again, or leave).
 
 A write refused for its history ("historyMismatch") is not a failure of the network: the
-client drops the answers in course and reads at once, without going offline and without
-waiting. A second such refusal before a write is taken again is handled as a failure of the
-connection, with its backoff, so it never reads in a loop.
+refusal says the history the store is on (its generation, and the incarnation of the document
+under the id, none if there is none), and a client told another one than its own ends at once,
+as when a `sync` says it (`"historyReplaced"`). A refusal that says no history (a protocol
+server whose decision was for another document, below), or the client's own, is handled as a
+failure of the connection, with its backoff, so it never reads in a loop.
 
 **What a server decided is for one document.** A server that serves a document over a channel
 decides, once per document and channel, what that channel may do with it (`access`). The
@@ -1125,7 +1138,8 @@ id is subscribed again through that next call (any call for the id), and is sent
 that it makes it
 (not after a deletion it was pushed, nor for an id with no document, which a client answering
 "behind" with a `sync` would read in a loop). A refusal of `access` is not kept: the next call
-asks again. So rights given for a
+asks again. Nor is a decision kept once the channel is not subscribed to the id, has no call for it
+unanswered and has no session joined to its ephemeral state: the next call asks again. So rights given for a
 document never serve the one created again under its id. Rights taken away from a document
 that stays are not seen this way: the server closes the channels of that user.
 
@@ -1208,7 +1222,7 @@ answer says.
 | Cursor at or after `head.through`, on the head the client is based on | `sync` answers with the entries after the cursor. |
 | Cursor at or after `head.through`, and the head is another one | `sync` answers with the head and the entries after the cursor: the client checks the head against what it has, keeps its cursor and replays the entries. |
 | First open, or a cursor behind `head.through` | `sync` answers with the head and the entries after `through`: fetch the chunks not held locally, set the cursor to `through`, replay the entries. |
-| The chunks of the head it was answered are not there, or their read is refused for its history | A commit retired them while they were read, or another document is under the id now. The client asks again from the head, with the same `sync`, and the answer goes through the same checks as any other (the history, the version, what the client may do): there is no second way to read a head. After 4 reads of a head that failed so, the read fails as one that the connection lost; it fails at once, without the rest of the 4, when the answer is the same head that has just failed. |
+| The chunks of the head it was answered are not there, or their read is refused for its history | A commit retired them while they were read, or another document is under the id now. The client asks again from the head, with the same `sync`, and the answer goes through the same checks as any other (the history, the version, what the client may do): there is no second way to read a head. After 4 reads of a head that failed so, the read fails as one that the connection lost, also when the answers were the same head each time. |
 
 It is one call either way: the client says where it is, and the store says what it is missing
 from there. A run cut short (the client asks for 500 entries at a time; the store gives 1000 at most, and
@@ -1295,7 +1309,7 @@ everything a write has to know about what is stored is in the keys:
 
 | Key | Record |
 | --- | --- |
-| `h/<generation>/<incarnation>/<head version>` | A head of the store: its root, `through`, the version of the code that committed it and the codec id; and the receipts of the `sync` answer that brought it (below) |
+| `h/<generation>/<incarnation>/<head version>` | A head of the store: its root, `through`, the version of the code that committed it and the codec id; and the pending transactions it does not cover (below) |
 | `e/<generation>/<incarnation>/<index>` | A log entry |
 | `o/<generation>/<incarnation>/<client>/<seq>` | An outbox transaction |
 | `c/<hash>` | A chunk of the state of a head, shared by whatever head uses it |
@@ -1351,30 +1365,28 @@ nothing corrects it. Only a transaction written before the head can be in it: on
 `baseIndex` is at or after the head's `through` was made on a log the head already covered, and
 is treated as always, with one exception: an inherited one whose `baseIndex` is ahead of where
 the local copy gets to (or the store, at a load without one) starts unresolved, as below
-([section 5](#a-restored-store)). For the others the receipts decide (section 4):
+([section 5](#a-restored-store)). For the others:
 
-**What is stored with a head**, for that decision:
+**What is stored with a head** is the pending transactions it does not cover (`uncovered`):
+for each author with a shown transaction written before the head's `through`, the lowest
+sequence number shown. A session writes it from what it shows when it writes the head, and the
+transactions it knows to be in the log behind the head (by the receipts of the answer that
+brought it, or by the entries read with it) leave the disk in the batch that writes it. Those it
+knows by the answer leave the outbox and the view before any listener hears of the head, so a
+listener that ends the read there leaves none of them on disk.
 
-- The receipts of the `sync` answer that brought it: for each author the session asked
-  about, the receipt, or that the store had none, and the `sweptIndex` of the answer. Of that
-  answer and no other: a receipt of an earlier answer says nothing of what got in since,
-  which the head may cover. A head that did not come in a `sync` answer of that session is
-  stored with none.
-- The pending transactions it does not cover (`uncovered`): for each author with a shown
-  transaction written before the head's `through`, the lowest sequence number shown. So a
-  session that reloads offline on a head it took from its own commit shows its backlog.
+**At load**, after the entries on disk are replayed (an author's entry among them is a
+receipt, which settles what it covers), an inherited transaction written before the head is
+shown when it is at or after the `uncovered` number of its author, and is **unresolved**
+otherwise, until the first `sync`.
 
-**The decision** is made in two places, by the same rules:
-
-- **At load**, after the entries on disk are replayed (an author's entry among them is a
-  receipt too), for every inherited transaction written before the head, with the receipts
-  stored with the head.
-- **At a jump**: a head read while the document is loaded, when the log between the cursor
-  and the head is not read. For every pending transaction written before what the head
-  covers that this session has put in an `append` or inherited, with the receipts of the
-  answer that brought the head. A transaction that was never in an `append` stays shown only
-  in a document without a local copy: stored, another session of the device may have taken
-  it and sent it.
+**At a jump** (a head read while the document is loaded, when the log between the cursor and
+the head is not read) the receipts of the answer that brought the head decide (section 4), for
+every pending transaction written before what the head covers that this session has put in an
+`append` or inherited. A transaction that was never in an `append` stays shown only in a
+document without a local copy: stored, another session of the device may have taken it and
+sent it. The receipts are of that answer and no other: a receipt of an earlier answer says
+nothing of what got in since, which the head may cover.
 
 | What the receipts say of its author | The transaction |
 | --- | --- |
@@ -1382,11 +1394,8 @@ the local copy gets to (or the store, at a load without one) starts unresolved, 
 | The store had nothing of the author, and had forgotten no author since its `baseIndex` (`baseIndex >= sweptIndex`) | The same. |
 | A receipt that covers it, with the cursor at or past the receipt's index | Is in the log behind the cursor: it leaves the outbox, decided as unknown (section 4). |
 | A receipt that covers it, with its index ahead of the cursor | **Unresolved**, until the log is read up to that index. |
-| No receipt of its author: the head was stored with none, or the author was not asked about | Unresolved. At a jump, what an earlier answer said of that author is forgotten: it says nothing of this head, and the author is asked about again. |
+| The author was not asked about | Unresolved. What an earlier answer said of that author is forgotten: it says nothing of this head, and the author is asked about again. |
 | The store had nothing of the author, and may have forgotten it (`baseIndex < sweptIndex`) | Unresolved: it may be in the head, and nothing can tell. It stays hidden while offline, and at the tip, live, it is handed over as expired. |
-
-At load, a transaction those rules leave unresolved is shown all the same when it is at or
-after the `uncovered` number of its author.
 
 An unresolved transaction is pending and counted as such (`hiddenTxs` in the status says how
 many there are), but it is not in the optimistic view and is not sent. The first `sync` asks
@@ -1397,24 +1406,23 @@ hidden when it is handed to the hook comes with the view the user had before the
 `optimisticState`: the last one that showed it, with the edit once, whether the head holds it
 or not. One that a receipt made shown again is handed over, if ever, with the view of then.
 
-The cost is of the case, not of every load: a session that wrote the head after its own
-`sync` finds its own backlog resolved, shown at once. What stays hidden until the first sync
-is what a session left unsent when the head on disk was written without a receipt of its
-author and without naming it as not covered: by another session that had not asked about it
-and did not hold it. An application that lets the user edit meanwhile lets them redo work that
-is about to appear; `hiddenTxs` is there to keep the editor closed.
+The cost is of the case, not of every load: a session that wrote the head finds its own
+backlog shown at once, as it showed it. What stays hidden until the first sync is what the
+session that wrote the head on disk did not show: another session's, which it did not hold (or
+held hidden), whether the head covers it or not. A transaction that session knew to be in the
+log is not there to hide: it left the disk with the head. With one session per local copy
+nothing is hidden at a load that the session did not hide. An application that lets the user
+edit meanwhile lets them redo work that is about to appear; `hiddenTxs` is there to keep the
+editor closed.
 
 **Nobody keeps the copy.** A head and an entry are the same bytes under the same key whatever
 session writes them, so no session owns the copy and none yields it. The rules are about the
 head only:
 
-- A session writes a head when it holds the state at that head's `through`: it read the head
-  from the store, or it took it in place and the state it kept for that index has the head's
-  root. A head it took without holding that state (off the commit stride and already behind
-  it) is not written: the head on disk and the entries after it stay, and still load. What
-  the server lets the client do (its permission, the size limit), if it changes under such a
-  head, gets to the disk with the next head that is written whole: an offline load uses the
-  last one saved until its first `sync`.
+- A session writes every head it takes, with its state at that head's `through`: it read the
+  head from the store, it took it in place and the state it kept for that index has the head's
+  root, or it took it in place off the commit stride, behind it, and fetched its state to know
+  its chunks (section 5).
 - The head on disk only goes forward. The write reads the keys in its transaction: if there
   is a head of its history of the same version or a later one, it writes nothing of the
   head's state. What the server lets the session do may change with no new head: then only the
@@ -1545,7 +1553,7 @@ The moment code of version `n` connects to write to a document:
 | Client | What happens |
 | --- | --- |
 | Connected, on a version below `n` | Receives the push, which is only a hint: it asks with `sync`, and stops if the answer says the document requires `n` (a notice that arrives late, after the deployment lowered the version again, stops nobody). Its pending transactions stay in the durable outbox. It stops with `{ reason: "versionRequired", requiredVersion: n }`; the application reloads with new code, reconnects, and sends the outbox. |
-| On a version below `n`, that missed the push | Its next `append` or `commit` is refused, and it stops the same way. |
+| On a version below `n`, that missed the push | Its next `append` or `commit` is refused. The refusal is a hint as the push is (it may have been made before the deployment lowered the version again): the client reads, and stops the same way if the answer says the document requires `n`. |
 | Opening the document later with a version below `n` | Is told `n` by its first `sync`, and does not load: loading fails with "versionRequired", an error that carries `n` (`requiredVersion`); a listener subscribed on its `loader` hears the stop. The same when it finds a head or a transaction of a newer version while loading. Loading offline from a local copy shows that copy, and stops on reaching the store. |
 | On version `n`, and may write | Upgrades the document (below). |
 | On version `n`, and only reads (`readOnly`, or a read-only connection) | Requires nothing and stops nobody. If the head is of an older version, it loads all the same: it migrates what it reads in memory and shows the document as its code does. While older code goes on committing, it reads each such head again from the store. |
@@ -1708,20 +1716,22 @@ phases and nothing else:
 | Local writes | idle, scheduled for the end of the turn, one write in course, waiting to try again, or given up. |
 
 A read ends in one of three ways, and it carries which one: `live` (the client is up to date),
-`again` (somebody asked for more while it ran, or the connection came back: the log is read
-again at once) or `later` (the connection was lost while it ran: the log is read again after a
-wait, which doubles up to 30 s). Nothing else starts a read, arms that wait or makes a client
-live. A client that is offline therefore always has a wait running, and one that is reading
-always ends in one of the three.
+`again` (somebody asked for more while it ran: the log is read again at once) or `later` (the
+connection was lost while it ran: the log is read again after a wait, which doubles up to
+30 s). A read whose answers may be void (the connection came back, `resync()`, another
+incarnation, the push of a version) does not end: another one takes its place at once, and
+what comes for the first is dropped. Nothing else starts a read, arms that wait or makes a
+client live. A client that is offline therefore always has a wait running, and one that is
+reading always ends in one of the three, or is replaced.
 
 **A late answer.** Every answer comes to a handler, which first looks at whether whoever asked
 is still there. What becomes of it is said per kind of answer:
 
 | Answer | If the client has ended or moved on meanwhile |
 | --- | --- |
-| A `sync`, the chunks of a head | Dropped if the read that asked is no longer the one in course (the client ended, lost the connection, or started another one), and no more chunks are asked for then. One that a push has made void since (pushes may have been lost, or the version required changed) is dropped, whether it is an answer or a refusal, and asked again at once: a head that came with it and was being read is still taken, and what comes after it is asked for. |
-| The answer of an append | It says where the entries are, and no more: the entries themselves come in a push, as everyone else's. A client that has not been pushed them when the answer comes reads. From a lost connection: still used, in the same way. Its failure does not take offline a client that has read the log whole since, through the connection there is now: that one reads again and sends. From a client that ended: dropped. Either way the next append can go. |
-| The head, the uploads and the answer of a commit | Dropped if the client can no longer commit or has started again from a head, and the commit is made again from where the client is; no more chunks go up then. A commit that got in is taken also by a client that went offline, and `commit()` resolves. Either way the next commit can go. |
+| A `sync`, the chunks of a head | Dropped if the read that asked is no longer the one in course (the client ended, lost the connection, or started another one), and no more chunks are asked for then. Whatever makes the answers of a read void (a `behind`, a `resync()`, another incarnation, the push of a version: pushes may have been lost, or the version required changed) starts another read at once, so a void answer is only ever the answer of a read that is not in course: two `sync` may be on the wire at once, and a head that was being read for the read that was replaced is not read on. The chunks of it that came are kept, also the ones that come late, and the next read does not ask for them again. |
+| The answer of an append | It says where the entries are, and no more: the entries themselves come in a push, as everyone else's. A client that has not been pushed them when the answer comes reads. From a lost connection (one a `disconnected` came for since it went): still used, in the same way, but its failure is not the word of the connection there is now: a client that is live reads again and sends, and one that is not does nothing with it. Any other failure is the word of the server, also when a `behind` or a `resync()` came meanwhile: a refusal for the version required reads (the requirement may have been lowered since), and the rest are taken as they are. From a client that ended: dropped. Either way the next append can go. |
+| The uploads and the answer of a commit | Dropped if the client can no longer commit or has started again from a head, and the commit is made again from where the client is; no more chunks go up then. A commit that got in is taken also by a client that went offline, and `commit()` resolves. The failure of a call of it that was in flight when the connection was lost is taken as that of an append from a lost connection. Either way the next commit can go. |
 | The first load of the disk | Dropped when the client was disposed of. |
 | A local write | Finished whatever happens. One that was fenced writes nothing if it had not reached the disk, is not tried again and says nothing about the copy. |
 | The cleanup of a deletion, or of a replaced history | Always goes on to its end. |
@@ -1761,7 +1771,8 @@ for an answer, and an answer that is late, lost or of a call that was given up o
 nothing to repair. The answer of an append says where its entries are, and a client that was
 not pushed them by then reads. The answer of a commit carries the head: a client whose commit
 landed, and that is still on the head it committed after, takes its own head in place from the
-answer, as it holds the state that head names; one whose commit lost reads, or notes the head
+answer, as it holds the state that head names (if a read brings that head first, it is taken as
+anybody else's, [section 5](#verification)); one whose commit lost reads, or notes the head
 version it was told.
 A client that is pushed the head it has just registered reads once, and is answered that it
 is on it already. Over a channel the bytes of an entry do not travel back to their author:
@@ -1823,7 +1834,7 @@ client of a document; the rest can differ per client or per deployment.
 | Max key length | 4096 characters | Value domain | A key is written whole in the chunk of its object (64 keys at most) and in the path of every operation under it. With it no chunk passes 3 MiB for its keys and structure. A string value has no such limit: a long one is stored in pieces of at most 16385 units (section 2, Long strings), so it can always be committed. What bounds a string is the max entry size for one written whole in one transaction (`text` operations grow it past that), and the memory of the clients. |
 | Blob key length | 256 characters | Store limit, fixed | A key is a hash; anything longer is not one. |
 | Client id length | 1 to 256 characters, well-formed UTF-16 | Store limit, fixed | A client id is a random id; anything longer is not one. |
-| Per channel: documents in use at a time, `docId` length, calls being answered, unsent answers | 1000; 1024 characters; 1000; 64 MiB or 64 × the push queue cap | Channel limit, fixed | Bounds what one connection can make the server hold. Over the last two the call fails as "unavailable" and is retried. Over the first two, a call fails as "tooLarge" and a subscription is refused, which the client end is told (section 1, "Deliver or signal"). |
+| Per channel: documents in use at a time, `docId` length, calls being answered, unsent answers | 1000; 1024 characters; 1000; 64 MiB or 64 × the push queue cap | Channel limit, fixed | Bounds what one connection can make the server hold. Over any of them but the length of the id a call fails as "unavailable", which is retried: there may be room later. An id that is too long fails as "tooLarge". A document with no room, or whose id is too long, has its subscription refused with the same code, which the client end is told (section 1, "Deliver or signal"). |
 | Incoming message | 128 MiB, joined from its pieces | Channel limit, fixed, per side | Bounds what one message makes a side hold; a longer one is dropped, and what waited for it times out or reads again. |
 | Heartbeat, call timeout | 20 seconds, 30 seconds | Channel config, client end | A silent link is pinged at every beat and replaced when the ping is not answered; a call not answered in time fails as "unavailable" and is retried. Shorter finds a dead link sooner; costs more pings. |
 | Message piece size | 16 KB | Channel config, per side | A longer message travels as pieces. Below what any WebSocket server takes unconfigured; higher sends fewer messages. |
@@ -1847,6 +1858,11 @@ is an accepted limit, not a defect to report or to fix.
 - **Outcomes after bootstrap.** A head does not record which covered transactions were no-ops.
   An author that bootstrapped past its own transactions sees them decided as unknown
   ([section 4](#receipts)).
+- **An edit another tab handed over as expired, decided as unknown.** The store takes a session
+  it does not know at any number. If a tab hands over the first edits of another one that is
+  offline, as expired, and later edits of that one get in, their receipt covers the first too:
+  the tab that made them decides them as unknown, though the log does not have them. The
+  discard hook was told, in the tab that handed them over.
 - **Server-side state after an abrupt cut.** If the last client is cut off before committing, a
   reader without a validator serves the last commit until a client opens the document again.
   A reader with the application's code gets the tail through a snapshot

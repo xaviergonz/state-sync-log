@@ -7,20 +7,13 @@ import {
   StateSyncLogError,
   update,
 } from "../../src/index"
-import { createTestStore, settle } from "../utils"
+import { createTestStore, readOnlyWhile, settle } from "../utils"
 
 type State = { n: number }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
-/** A function whose calls wait until they are let go. */
-function gate() {
-  let open!: () => void
-  const opened = new Promise<void>((resolve) => {
-    open = resolve
-  })
-  return { opened, open }
-}
+const gate = () => Promise.withResolvers<void>()
 
 const set = (doc: StateSyncLogDoc<State>, n: number) =>
   update(() => {
@@ -36,7 +29,7 @@ describe("what a commit leaves behind", () => {
     const connection: StateSyncLogConnection = {
       ...inner,
       commit: async (args) => {
-        await held?.opened
+        await held?.promise
         return inner.commit(args)
       },
     }
@@ -57,7 +50,7 @@ describe("what a commit leaves behind", () => {
     await sleep(idleMs + 50)
     const waiting = held
     held = null
-    waiting.open()
+    waiting.resolve()
     // the commit that was due goes right after the one that ends: not another wait later
     await sleep(idleMs / 3)
     expect(await storeDoc.readCommittedState()).toMatchObject({
@@ -74,14 +67,17 @@ describe("what a commit leaves behind", () => {
     const inner = storeDoc.createConnection()
     const commitHeld = gate()
     let appendHeld: ReturnType<typeof gate> | null = null
+    let refused = false
     const connection: StateSyncLogConnection = {
       ...inner,
+      sync: readOnlyWhile(inner.sync, () => refused),
       commit: async () => {
-        await commitHeld.opened
+        await commitHeld.promise
+        refused = true
         throw new StateSyncLogError("unauthorized")
       },
       append: async (entries) => {
-        await appendHeld?.opened
+        await appendHeld?.promise
         return inner.append(entries)
       },
     }
@@ -102,10 +98,10 @@ describe("what a commit leaves behind", () => {
     const behind = set(doc, 3)
     expect(doc.getStatus().pendingTxs).toBe(2)
 
-    commitHeld.open()
+    commitHeld.resolve()
     await settle()
     expect(doc.getStatus().readOnly).toBe(true)
-    appendHeld.open()
+    appendHeld.resolve()
     appendHeld = null
     await settle()
     await settle()

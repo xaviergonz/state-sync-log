@@ -14,6 +14,7 @@ import {
   handTx,
   loadDoc,
   MemoryLocalPersistence,
+  readOnlyWhile,
   settle,
   storedHead,
 } from "../utils"
@@ -307,6 +308,7 @@ function controlled(sd: any) {
   })
   const connection = {
     ...inner,
+    sync: readOnlyWhile(inner.sync, () => !control.canEdit),
     async append(entries: Uint8Array[]) {
       if (control.landThenRefuse) {
         // the permission goes away right after this append got in, and its push is lost

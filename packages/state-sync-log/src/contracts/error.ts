@@ -28,6 +28,12 @@ export function isErrorCode(value: unknown): value is StateSyncLogErrorCode {
 }
 
 /**
+ * The history a store is on, as a refusal for another history says it: the generation of the
+ * store, and the incarnation of the document under the id, null when there is none.
+ */
+export type StateSyncLogStoreHistory = { generation: string; incarnation: string | null }
+
+/**
  * What the library throws for an outcome a correct program can meet: a value that is not JSON in
  * an edit, a rule that rejects it, an item somebody else removed, a server that cannot be
  * reached. A misuse that only a bug in the calling code causes (a draft helper outside a recipe,
@@ -41,6 +47,16 @@ export class StateSyncLogError extends Error {
    * the server that no longer speaks to this version of the library.
    */
   readonly requiredVersion?: number
+  /**
+   * With "tooLarge", when a connection refuses an append because one of its entries is larger
+   * than the store takes: the largest entry the store takes, in bytes.
+   */
+  readonly maxEntryBytes?: number
+  /**
+   * With "historyMismatch", when the store can say it: the history the store is on, its
+   * generation and the incarnation of the document under the id (null when there is none).
+   */
+  readonly history?: StateSyncLogStoreHistory
 
   constructor(
     code: StateSyncLogErrorCode,
@@ -48,6 +64,10 @@ export class StateSyncLogError extends Error {
     options?: {
       /** With "versionRequired": the version the document requires. */
       requiredVersion?: number
+      /** With "tooLarge": the largest entry the store takes, in bytes. */
+      maxEntryBytes?: number
+      /** With "historyMismatch": the history the store is on. */
+      history?: StateSyncLogStoreHistory
       /** What was thrown that this error stands for, as in any `Error`. */
       cause?: unknown
     }
@@ -56,6 +76,8 @@ export class StateSyncLogError extends Error {
     this.name = "StateSyncLogError"
     this.code = code
     if (options?.requiredVersion !== undefined) this.requiredVersion = options.requiredVersion
+    if (options?.maxEntryBytes !== undefined) this.maxEntryBytes = options.maxEntryBytes
+    if (options?.history !== undefined) this.history = options.history
     Object.setPrototypeOf(this, new.target.prototype)
   }
 }

@@ -268,6 +268,20 @@ export function flakyConnection(storeDoc: StateSyncLogStoreDoc): FlakyConnection
   }
 }
 
+/**
+ * `sync`, saying in its answers that the client may only read while `denied()`: the connection
+ * contract asks one that refuses writes to say so in its reads.
+ */
+export function readOnlyWhile(
+  sync: StateSyncLogConnection["sync"],
+  denied: () => boolean
+): StateSyncLogConnection["sync"] {
+  return async (args) => {
+    const answer = await sync(args)
+    return answer.kind === "ok" && denied() ? { ...answer, readOnly: true } : answer
+  }
+}
+
 /** Local persistence in memory, with the semantics an adapter must have. */
 export class MemoryLocalPersistence implements StateSyncLogLocalPersistence {
   /** docId -> key -> bytes. */

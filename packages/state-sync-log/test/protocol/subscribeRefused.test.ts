@@ -9,7 +9,7 @@ import {
 import { StateSyncLogProtocolClient } from "../../src/protocol/client"
 import { StateSyncLogProtocolServer } from "../../src/protocol/server"
 import { encodeMessage } from "../../src/protocol/wire"
-import { codeOf, loadDoc, settle } from "../utils"
+import { loadDoc, settle } from "../utils"
 import { createLink, sentMessages, type TestChannel } from "./testLink"
 
 // A channel takes 1000 documents in use at a time. A subscription over that is refused, and the
@@ -66,8 +66,11 @@ it("a document whose subscription is refused for the limit does not load as if i
   try {
     const unsubscribes = fill(1000)
     await settle()
-    expect(await codeOf(loadDoc<Board>({ connection: client.createConnection("live") }))).toBe(
-      "tooLarge"
+    await expect(loadDoc<Board>({ connection: client.createConnection("live") })).rejects.toEqual(
+      new StateSyncLogError(
+        "unavailable",
+        "the client has 1000 documents in use on this channel already"
+      )
     )
 
     // once the client is done with another one, the next attempt gets its pushes
@@ -148,7 +151,7 @@ it("a document refused once it is loaded stops being live, and subscribes again 
 
     // what the server would send had it had no room for that subscribe
     link.client.receive(
-      encodeMessage({ type: "refused", docId: "live", attempt: refused, code: "tooLarge" })
+      encodeMessage({ type: "refused", docId: "live", attempt: refused, code: "unavailable" })
     )
     await settle()
     expect(reader.getStatus().connection).not.toBe("live")
@@ -161,7 +164,7 @@ it("a document refused once it is loaded stops being live, and subscribes again 
 
     // the refusal of the attempt before changes nothing now
     link.client.receive(
-      encodeMessage({ type: "refused", docId: "live", attempt: refused, code: "tooLarge" })
+      encodeMessage({ type: "refused", docId: "live", attempt: refused, code: "unavailable" })
     )
     await settle()
     expect(reader.getStatus().connection).toBe("live")

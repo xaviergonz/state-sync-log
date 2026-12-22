@@ -5,8 +5,7 @@ import type {
 } from "../contracts/connection"
 import { StateSyncLogError } from "../contracts/error"
 import type { StateSyncLogJSONValue } from "../contracts/json"
-import { isChunkMissing } from "../encoding/chunkAssembly"
-import { collectChunkKeys, encodeMissingChunks, indexLocalChunks } from "../encoding/chunks"
+import { collectChunkKeys, encodeMissingChunks } from "../encoding/chunks"
 import { merkleRoot } from "../encoding/chunkTree"
 import type { Adopted, Canon, OwnCommit, Snapshot } from "./canon"
 import type { ChunksDriver, Inputs, Outcome } from "./drivers"
@@ -31,9 +30,13 @@ type CommitPhase =
   | { kind: "turn"; timer: Timer }
   | {
       kind: "running"
-      /** The head it is registering, so that it is recognised when it comes back. */
-      own: OwnCommit | null
+      /**
+       * The connection was lost since what it is waiting for was asked (its uploads, or the
+       * call that registers it): a failure of that is not the word of the connection there is now.
+       */
+      lost: boolean
     }
+
 /** What a write says of its client: the version of its code, and the history it is on. */
 export type Writer = StateSyncLogHistory & { version: number }
 
@@ -58,10 +61,12 @@ type Host = {
   canCommit(): boolean
   /** Whether a client is this session, or one whose outbox it inherited. */
   isMine(client: string): boolean
-  /** A commit failed, in a document that has not ended. */
-  failed(error: unknown): void
-  /** The store answered a commit: it was not refused. */
-  answered(): void
+  /**
+   * A commit failed, in a document that has not ended.
+   *
+   * @param lost The connection was lost since what failed was asked.
+   */
+  failed(error: unknown, lost: boolean): void
   /** A message of the store said which version its head is of. */
   headVersionIs(version: number): void
   /** The head this client registered is the head now: whether it was taken in place. */
@@ -92,11 +97,6 @@ export class Commits<State extends object> {
   private readonly waiters: (() => void)[] = []
   /** Nobody is committing, a quiet time or a turn is counted, or this client is committing. */
   private phase: CommitPhase = { kind: "none" }
-  /**
-   * The head a chunk was missing of, as the keys of it were worked out: the log was read for it
-   * once, as a commit of another client retires the chunks of the head it replaces.
-   */
-  private missedOf: { epoch: number; headVersion: number } | null = null
 
   constructor(
     options: Pick<StateSyncLogDocOptions<State>, "autoCommit" | "readOnly">,
@@ -254,9 +254,9 @@ export class Commits<State extends object> {
     this.release()
   }
 
-  /** The head the commit in course is registering, if one is and it has got that far. */
-  get own(): OwnCommit | null {
-    return this.phase.kind === "running" ? this.phase.own : null
+  /** The connection was lost (a `disconnected` push), with what a commit in course asked of it. */
+  connectionLost(): void {
+    if (this.phase.kind === "running") this.phase.lost = true
   }
 
   /** Whether a commit is in course. */
@@ -274,7 +274,7 @@ export class Commits<State extends object> {
     const committing = this.phase
     if (committing.kind === "running") return
     if (committing.kind === "turn" || committing.kind === "quiet") clearTimeout(committing.timer)
-    const run: CommitRun = { kind: "running", own: null }
+    const run: CommitRun = { kind: "running", lost: false }
     this.phase = run
     this.inCommit(run, () => this.step(run, target, 0))
   }
@@ -295,55 +295,15 @@ export class Commits<State extends object> {
   /** A commit ended: registered, given up, or with `error`. The next one can go. */
   private end(run: CommitRun, error?: unknown): void {
     if (this.phase !== run) return
-    if (error !== undefined && !this.ended) this.host.failed(error)
+    if (error !== undefined && !this.ended) this.host.failed(error, run.lost)
     this.phase = { kind: "none" }
     this.release()
     this.look()
   }
 
-  private loadHeadKeys(
-    run: CommitRun,
-    target: Snapshot<State>,
-    attempt: number,
-    root: string
-  ): void {
-    const { canon } = this
-    const { epoch, headVersion } = canon
-    this.chunks.download(
-      () => (this.ended ? null : { root, local: indexLocalChunks(canon.held) }),
-      () => this.ended,
-      (outcome) =>
-        this.inCommit(run, () => {
-          const same = canon.epoch === epoch && canon.headVersion === headVersion
-          if (this.ended || !same) {
-            this.end(run)
-            return
-          }
-          if ("error" in outcome) {
-            const missed = this.missedOf
-            if (
-              !isChunkMissing(outcome.error) ||
-              (missed?.epoch === epoch && missed.headVersion === headVersion)
-            ) {
-              throw outcome.error
-            }
-            // the head may be another one by now, which this client has not heard of. Read first,
-            // so that the commit asked for as this one ends waits for the read
-            this.missedOf = { epoch, headVersion }
-            this.host.catchUp()
-            this.end(run)
-            return
-          }
-          canon.headKeysAre(collectChunkKeys(outcome.value))
-          this.step(run, target, attempt)
-        })
-    )
-  }
-
   /**
    * A commit, from what it takes to make it to the call that registers it. It starts again from
-   * here when the keys of the head had to be worked out, and when a chunk expired between its
-   * upload and the commit.
+   * here when a chunk expired between its upload and the commit.
    */
   private step(run: CommitRun, target: Snapshot<State>, attempt: number): void {
     const { canon, host } = this
@@ -354,22 +314,12 @@ export class Commits<State extends object> {
       this.end(run)
       return
     }
-    const { headChunks } = canon
-    if (headChunks === null) {
-      this.end(run)
-      return
-    }
-    const headKeys = headChunks.keys
-    if (headKeys === null) {
-      this.loadHeadKeys(run, target, attempt, headChunks.root)
-      return
-    }
+    const headKeys = canon.headChunks.keys
     const state = target.state as StateSyncLogJSONValue
     const keys = collectChunkKeys(state)
     const chunks = encodeMissingChunks(state, (key) => headKeys.has(key))
     const root = merkleRoot(state)
     const own: OwnCommit = { root, through: target.index, keys, state, bytes: target.bytes }
-    run.own = own
 
     this.uploadAndRegister({
       run,
@@ -401,7 +351,11 @@ export class Commits<State extends object> {
   private uploadAndRegister(job: CommitAttempt<State>): void {
     const givenUp = () => this.hasGivenUp(job)
     this.chunks.upload(
-      () => (this.ended ? null : { history: job.writer, chunks: [...job.chunks] }),
+      () => {
+        if (this.ended) return null
+        job.run.lost = false
+        return { history: job.writer, chunks: [...job.chunks] }
+      },
       givenUp,
       (uploaded) =>
         this.inCommit(job.run, () => {
@@ -420,17 +374,18 @@ export class Commits<State extends object> {
 
   private registerCommit(job: CommitAttempt<State>): void {
     this.inputs.call(
-      () =>
-        this.ended
-          ? null
-          : {
-              ...job.writer,
-              expectedHeadVersion: job.expectedHeadVersion,
-              root: job.own.root,
-              through: job.at.index,
-              keep: [...job.chunks.keys()],
-              drop: [...job.headKeys].filter((key) => !job.own.keys.has(key)),
-            },
+      () => {
+        if (this.ended) return null
+        job.run.lost = false
+        return {
+          ...job.writer,
+          expectedHeadVersion: job.expectedHeadVersion,
+          root: job.own.root,
+          through: job.at.index,
+          keep: [...job.chunks.keys()],
+          drop: [...job.headKeys].filter((key) => !job.own.keys.has(key)),
+        }
+      },
       (args) => this.connection.commit(args),
       (registered) => this.inCommit(job.run, () => this.onRegistered(job, registered))
     )
@@ -456,7 +411,6 @@ export class Commits<State extends object> {
       this.handleStepFailure(job, registered.error)
       return
     }
-    this.host.answered()
     const result = registered.value
     if (!result.ok) {
       if (result.head.headVersion === job.expectedHeadVersion) this.host.catchUp()

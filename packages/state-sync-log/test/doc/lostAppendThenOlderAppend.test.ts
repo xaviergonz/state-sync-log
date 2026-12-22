@@ -22,7 +22,7 @@ it("a reader learns of an entry whose append failed after writing, even if an ol
   const gate = Promise.withResolvers<void>()
   store.storage.append = async (...args) => {
     const result = await append(...args)
-    if (result.kind === "ok" && result.entries[0].index === 1) {
+    if (result.entries[0]?.index === 1) {
       // written, answered late
       await gate.promise
     } else {

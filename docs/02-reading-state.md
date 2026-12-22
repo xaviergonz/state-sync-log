@@ -38,7 +38,7 @@ try {
   } else if (isStateSyncLogError(error, "unauthorized")) {
     showLogin()
   } else {
-    throw error // error.code === "unavailable", or a bug
+    throw error // see the table, or one of your own rules or migrations
   }
 }
 ```
@@ -47,7 +47,12 @@ try {
 | --- | --- |
 | `"notFound"` | The document does not exist |
 | `"unauthorized"` | The server refuses this client |
-| `"unavailable"` | The server does not answer and there is no local copy ([Offline](./06-offline-and-commits.md)) |
+| `"unavailable"` | There is no local copy ([Offline](./06-offline-and-commits.md)), and the server does not answer or has no room for another document of this client ([Fixed limits](./07-server.md#fixed-limits)) |
+| `"tooLarge"` | The id of the document is over 1024 characters, on a connection over a channel ([Fixed limits](./07-server.md#fixed-limits)) |
+| `"versionRequired"` | The document requires a newer version than the one of this code (`error.requiredVersion`), or the server a newer version of the library (no `requiredVersion`): reload the application ([Versions and migrations](./09-versions.md)) |
+| `"stopped"` | It was disposed of while it loaded, or the document was replaced by another one meanwhile (a backup was restored, or it was created again under its id): in the second case, load again |
+
+What `validate`, `applyTx` or a migration throws while the document loads rejects `load` as it is.
 
 `load` is the boundary between "no document" and "a document that works": after it resolves,
 every read and edit is synchronous and never waits for the network.

@@ -34,17 +34,13 @@ export type OwnCommit = {
   bytes: number
 }
 
-/**
- * What a client knows of the chunks of the head: the keys of every one of them, the root they
- * hang from (a head adopted without holding its state: what it takes to work the keys out), or
- * nothing (a document made from its local copy, which does not say what the head is made of).
- */
+/** What a client knows of the chunks of the head: the root and the keys of every one of them. */
 export type HeadChunks = {
   /** The chunk its state hangs from. */
   root: string
-  /** The keys of all of its chunks, once they have been worked out. */
-  keys: Set<string> | null
-} | null
+  /** The keys of all of its chunks. */
+  keys: Set<string>
+}
 
 /** What the log says of an entry, before anything is done with it. */
 export type EntryRead =
@@ -63,9 +59,9 @@ export type Adopted =
   | "diverged"
   /**
    * In place. `upgraded`: it is the head that upgrades the document to the version of this
-   * code. `state`: its state, if this client holds it.
+   * code. `state`: its state.
    */
-  | { upgraded: boolean; state: StateSyncLogJSONValue | null }
+  | { upgraded: boolean; state: StateSyncLogJSONValue }
 
 /**
  * The canonical side of a document: what every client that is up to date agrees on. A pure
@@ -102,8 +98,11 @@ export class Canon<State extends object> {
   /** The version of the code that committed it, which the entries after it are of too. */
   private _headCode = 0
   private _through = 0
-  /** What this client knows of the chunks of the head, which a commit has to tell apart. */
-  private _headChunks: HeadChunks = null
+  /**
+   * What this client knows of the chunks of the head, which a commit has to tell apart. Set
+   * with the state: by `startFrom`, and then by every head adopted.
+   */
+  private _headChunks!: HeadChunks
   /** Bytes of every entry read since the document was loaded. It only goes up. */
   private _entryBytes = 0
   /** What `entryBytes` was at the entry the head covers through, or the closest known below. */
@@ -303,26 +302,20 @@ export class Canon<State extends object> {
    * this client is based on, both decided the same log from the same head, so the two hold the
    * same state, or one of them is wrong. After a later head of the older code, it decided part
    * of the log by the older rules, and this client starts again from it.
-   *
-   * @param own The head this client is registering right now, if it is registering one.
    */
-  adoptInPlace(head: StateSyncLogHead, own: OwnCommit | null): Adopted {
+  adoptInPlace(head: StateSyncLogHead): Adopted | "fetch" {
     // a head never covers less than the one before: one that does is not adopted as it is
     if (head.through < this._through || head.through > this._cursor) return "no"
     if (head.version !== this.rules.version) return "no"
-    if (own !== null && own.through === head.through && own.root === head.root) {
-      return this.adoptOwnCommit(head, own)
-    }
     const { root } = head
     // an upgrade covers the whole log there was: another cut is not the one this client took
     if (!this.upgraded && head.through !== this._cursor) return "no"
     const snapshot =
       this.snapshots.get(head.through) ??
       (head.through === this._cursor ? this.commitTip() : undefined)
-    if (!snapshot) {
-      // off the stride and already behind this client: nothing to compare it with
-      return this.adoptHead(head, { root, keys: null }, null)
-    }
+    // off the stride and already behind this client: nothing to compare it with, and its state
+    // is fetched to be taken (`adoptFetched`)
+    if (!snapshot) return "fetch"
     const state = snapshot.state as StateSyncLogJSONValue
     if (merkleRoot(state) !== root) {
       // a head of the newer code that comes right after this client's own was made from it, and
@@ -331,7 +324,7 @@ export class Canon<State extends object> {
       if (!this.upgraded && head.headVersion !== this._headVersion + 1) return "no"
       return "diverged"
     }
-    return this.adoptHead(head, { root, keys: collectChunkKeys(state) }, state, snapshot.bytes)
+    return this.adoptHead(head, collectChunkKeys(state), state, snapshot.bytes)
   }
 
   /**
@@ -341,18 +334,26 @@ export class Canon<State extends object> {
    */
   adoptOwnCommit(head: StateSyncLogHead, own: OwnCommit): Adopted {
     if (!this.upgraded && this._cursor !== head.through) return "no"
-    return this.adoptHead(head, { root: own.root, keys: own.keys }, own.state, own.bytes)
+    return this.adoptHead(head, own.keys, own.state, own.bytes)
   }
 
   /**
-   * @param chunks The keys of its chunks, or the root they hang from.
-   * @param state Its state, if this client holds it.
+   * A head `adoptInPlace` asked to fetch, with its state: taken in place, unless this client
+   * took a later one while it was fetched. Nothing of what this client holds is compared with it.
+   */
+  adoptFetched(head: StateSyncLogHead, state: StateSyncLogJSONValue): Adopted {
+    if (head.headVersion <= this._headVersion) return "no"
+    return this.adoptHead(head, collectChunkKeys(state), state)
+  }
+
+  /**
+   * @param keys The keys of its chunks.
    * @param bytes What `entryBytes` was at the entry the head covers through, if it is known.
    */
   private adoptHead(
     info: StateSyncLogHead,
-    chunks: NonNullable<HeadChunks>,
-    state: StateSyncLogJSONValue | null,
+    keys: Set<string>,
+    state: StateSyncLogJSONValue,
     bytes?: number
   ): Adopted {
     const upgraded = !this.upgraded
@@ -361,7 +362,7 @@ export class Canon<State extends object> {
     this._headCode = this.rules.version
     this._headVersion = info.headVersion
     this._through = info.through
-    this._headChunks = chunks
+    this._headChunks = { root: info.root, keys }
     const behind = this._through < this._cursor
     let base = behind ? bytes : this._entryBytes
     for (const [index, snapshot] of this.snapshots) {
@@ -373,10 +374,5 @@ export class Canon<State extends object> {
     }
     if (base !== undefined && base > this._baseBytes) this._baseBytes = base
     return { upgraded, state }
-  }
-
-  /** The keys of the chunks of the head were worked out. */
-  headKeysAre(keys: Set<string>): void {
-    if (this._headChunks !== null) this._headChunks = { root: this._headChunks.root, keys }
   }
 }

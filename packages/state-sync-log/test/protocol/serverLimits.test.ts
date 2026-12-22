@@ -218,17 +218,35 @@ describe("what the server takes from a client that is not this library", () => {
     }
 
     it("serves a limited number of documents at a time to one client", async () => {
-      const { channelClient, opened, channelServer } = await setup()
+      const { store, channelClient, opened, channelServer } = await setup()
       const unsubscribes: (() => void)[] = []
       for (let i = 0; i < 1000; i++) {
         unsubscribes.push(channelClient.createConnection(`doc-${i}`).subscribe(() => {}))
       }
       await settle()
       expect(opened).toHaveLength(1000)
-      // 1000 are in use: there is no room for another
-      expect(await codeOf(channelClient.createConnection("doc-1000").getBlobs(["k"]))).toBe(
-        "tooLarge"
-      )
+      // 1000 are in use: there is no room for another until the client is done with one. No call
+      // is answered "tooLarge" for that: a write answered so would stop the document
+      const write = await appendArgs(store, [new Uint8Array([1])])
+      const { generation, incarnation, version } = write
+      const history = { generation, incarnation }
+      const callsOf = (docId: string) => {
+        const connection = channelClient.createConnection(docId)
+        const commit = { expectedHeadVersion: 1, root: "k", through: 0, keep: [], drop: [] }
+        return Promise.all(
+          [
+            connection.sync({ version, write: false, at: "head", limit: 1, clients: [] }),
+            connection.getBlobs(["k"]),
+            connection.append(write),
+            connection.commit({ ...history, version, ...commit }),
+            connection.putBlobs({ ...history, blobs: [] }),
+            connection.touchBlobs({ ...history, keys: ["k"] }),
+          ].map(codeOf)
+        )
+      }
+      expect(await callsOf("doc-1000")).toEqual(Array(6).fill("unavailable"))
+      // an id that is too long never fits
+      expect(await callsOf("x".repeat(1025))).toEqual(Array(6).fill("tooLarge"))
       // one it serves already is still served. The documents are not there: a read of their
       // blobs is refused for that, and not for room
       expect(await codeOf(channelClient.createConnection("doc-5").getBlobs(["k"]))).toBe(
@@ -279,7 +297,7 @@ describe("what the server takes from a client that is not this library", () => {
       channelClient.dispose()
     })
 
-    it("makes room for a document by letting go of one that was only called", async () => {
+    it("lets go of a document that was only called once its calls are answered", async () => {
       const { store, channelClient, opened, channelServer } = await setup()
       for (let i = 0; i < 1001; i++) {
         await store.createDoc({ docId: `doc-${i}`, initialState: {} })
@@ -294,11 +312,12 @@ describe("what the server takes from a client that is not this library", () => {
       }
       expect(new Set(codes)).toEqual(new Set(["no error"]))
       expect(opened).toHaveLength(1001)
-      // the ones that were called are kept while there is room: `access` is not asked again
+      // none was kept: more than the channel may have in use at a time were called, and the
+      // next call of one of them asks `access` again
       expect(await codeOf(channelClient.createConnection("doc-999").getBlobs(["k"]))).toBe(
         "no error"
       )
-      expect(opened).toHaveLength(1001)
+      expect(opened).toHaveLength(1002)
       channelServer.dispose()
     })
 

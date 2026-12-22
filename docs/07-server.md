@@ -268,7 +268,10 @@ again, restored on its own, or created where there was none), the next call for 
 `access` again, and nothing of the new document goes through what was decided for the old one
 (no read, no write, no push).
 
-What `access` allows is kept for as long as the socket uses that document. Rights taken away
+What `access` allows is kept for as long as the socket uses that document: while it is
+subscribed to it (a loaded document is, from before its first call), has sessions of its
+ephemeral state joined, or has calls for it in course. A socket that only makes calls for a
+document, with none of those, has `access` asked again at its next call. Rights taken away
 from a user for a document that stays (the same document, under the same id) do not reach a
 socket that already has it open: close the sockets of that user, and the next socket asks
 `access` again.
@@ -651,7 +654,7 @@ They are not options:
 | Blobs in the answer to one `getBlobs` | 64, and 256 KiB (one blob at least) | The answer stops there; the client asks for the rest |
 | Length of the key of a blob | 256 characters | `"invalidValue"` |
 | Size of one blob | 8 MiB, or 2 × `maxEntryBytes` if that is more | `"tooLarge"` |
-| Documents in use at a time over one channel (one socket of one client): subscribed to, or with a call being answered | 1000 | `"tooLarge"` for the next one, until the client is done with another: for its call, and for its subscription, which the client is told is refused (its `load` rejects, and a document that was loaded stops being live and tries again as it does after a disconnection) |
+| Documents in use at a time over one channel (one socket of one client): subscribed to, or with a call being answered | 1000 | `"unavailable"` for the next one, until the client is done with another: for its calls, and for its subscription, which the client is told is refused (a `load` with no local copy rejects, with a `message` that says why; a document that is loaded, or that has a local copy to load from, is not live and tries again as it does after a disconnection) |
 | Length of a `docId` over a channel | 1024 characters | `"tooLarge"` |
 | Calls of one channel being answered at a time | 1000 | `"unavailable"`: the client retries |
 | Answers of one channel not yet sent | 64 MiB, or 64 × `maxUnsentBytes` if that is more | `"unavailable"`: the client retries |
@@ -661,7 +664,7 @@ They are not options:
 
 A document whose `commit` is refused with `"tooLarge"` or `"invalidValue"`, or its `append`
 with `"invalidValue"`, stops with `stopped.reason` `"refused"`: sending the same again would be
-refused again. An `append` refused with `"tooLarge"` makes the client read the limit of the
-server and hand over what is over it
-([`maxEntryBytes`](#new-statesynclogstoreoptions)); it stops only if the server refuses again
-what its own limit lets through.
+refused again. An `append` refused with `"tooLarge"` because one of its entries is over the
+limit of the server ([`maxEntryBytes`](#new-statesynclogstoreoptions), which the refusal says)
+makes the client read, and hand over what is over it; it stops at a refusal that says no limit,
+or one that every entry of the call fits in.

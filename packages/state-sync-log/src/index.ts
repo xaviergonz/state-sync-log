@@ -25,6 +25,7 @@ export {
   isStateSyncLogError,
   StateSyncLogError,
   type StateSyncLogErrorCode,
+  type StateSyncLogStoreHistory,
 } from "./contracts/error"
 export type {
   StateSyncLogJSONObject,

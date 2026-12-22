@@ -9,11 +9,12 @@ import {
   StateSyncLogStore,
   update,
 } from "../../src/index"
-import { appendArgs, codeOf, loadDoc, recordStops, settle } from "../utils"
+import { appendArgs, codeOf, loadDoc, recordStops, settle, writeHistoryOf } from "../utils"
 
 // A write made for a history of the document that is not the one there is now is refused with a
-// code of its own: nothing was written, so the store tells nobody to read, and the client that
-// made it does not wait to try again: it reads at once, and the read says what became of it.
+// code of its own: nothing was written, so the store tells nobody to read. The refusal says the
+// history the store is on, and the client that made it ends at once; one that does not say it,
+// or says the one the client is on, is taken as any failure, and the client waits to read again.
 
 type State = { items: string[] }
 
@@ -34,12 +35,20 @@ it("refuses a write for another incarnation without telling the listeners to rea
   store.dispose()
 })
 
-it("reads at once, without going offline, when its append is refused for another incarnation", async () => {
+it("ends at once, without reading or going offline, when its append is refused for another incarnation", async () => {
   const store = new StateSyncLogStore()
   const first = await store.createDoc<State>({ docId: "x", initialState: { items: [] } })
   const inner = store.doc("x").createConnection()
   // the client hears no push, as when the one of the deletion was lost
-  const connection: StateSyncLogConnection = { ...inner, subscribe: () => () => {} }
+  let syncs = 0
+  const connection: StateSyncLogConnection = {
+    ...inner,
+    subscribe: () => () => {},
+    sync: (args) => {
+      syncs++
+      return inner.sync(args)
+    },
+  }
   const doc = await loadDoc<State>({ connection, autoCommit: false })
   const seen: StateSyncLogStatus["connection"][] = []
   doc.subscribeStatus((status) => {
@@ -48,24 +57,52 @@ it("reads at once, without going offline, when its append is refused for another
 
   await first.delete()
   await store.createDoc<State>({ docId: "x", initialState: { items: ["new"] } })
+  syncs = 0
   update(() => {
     draft(doc).items.push("for the deleted one")
   })
-  // no timer runs: the read that follows the refusal is not a retry after a wait
   for (let i = 0; i < 20 && doc.getStatus().stopped === null; i++) await settle()
 
+  // the refusal says the history the store is on: nothing needs to be read to know it
   expect(doc.getStatus().stopped?.reason).toBe("historyReplaced")
+  expect(syncs).toBe(0)
   expect(seen).not.toContain("offline")
   expect((await store.doc("x").readCommittedState()).state).toEqual({ items: ["new"] })
   doc.dispose()
   store.dispose()
 })
 
-it("waits to try again when a write is refused for its history and the read says the same one", async () => {
+it("ends at once when its commit is refused for another incarnation", async () => {
+  const store = new StateSyncLogStore()
+  const first = await store.createDoc<State>({ docId: "x", initialState: { items: [] } })
+  const inner = store.doc("x").createConnection()
+  const connection: StateSyncLogConnection = { ...inner, subscribe: () => () => {} }
+  const doc = await loadDoc<State>({ connection, autoCommit: false })
+  update(() => {
+    draft(doc).items.push("a")
+  })
+  await doc.whenSynced()
+  const seen: StateSyncLogStatus["connection"][] = []
+  doc.subscribeStatus((status) => {
+    seen.push(status.connection)
+  })
+
+  await first.delete()
+  await store.createDoc<State>({ docId: "x", initialState: { items: ["new"] } })
+  await doc.commit().catch(() => {})
+  for (let i = 0; i < 20 && doc.getStatus().stopped === null; i++) await settle()
+
+  expect(doc.getStatus().stopped?.reason).toBe("historyReplaced")
+  expect(seen).not.toContain("offline")
+  doc.dispose()
+  store.dispose()
+})
+
+it("waits to read again when a write is refused for its history without saying which one", async () => {
   const store = new StateSyncLogStore()
   await store.createDoc<State>({ docId: "x", initialState: { items: [] } })
   const inner = store.doc("x").createConnection()
-  // a store that disagrees with itself: its reads say the history its writes refuse
+  // as a server whose binding holds an incarnation of its own: the refusal says no history
   let appends = 0
   const connection: StateSyncLogConnection = {
     ...inner,
@@ -80,55 +117,37 @@ it("waits to try again when a write is refused for its history and the read says
   })
   await settle()
 
-  expect(appends).toBe(2)
+  expect(appends).toBe(1)
   expect(doc.getStatus()).toMatchObject({ connection: "offline", stopped: null })
   doc.dispose()
   store.dispose()
 })
 
-it("reads at once again after a refusal for its history once a commit of it has gone through", async () => {
+it("waits to read again when a write is refused for its history saying the one it is on", async () => {
   const store = new StateSyncLogStore()
-  await store.createDoc<State>({ docId: "x", initialState: { items: [] } })
-  const inner = store.doc("x").createConnection()
-  // a client that only commits: the store refuses its first commit and its third for their
-  // history, and the reads that follow say it is the same one. A commit that went through in
-  // between makes the second refusal one to read at once for too
-  let commits = 0
+  const storeDoc = await store.createDoc<State>({ docId: "x", initialState: { items: [] } })
+  const inner = storeDoc.createConnection()
+  // the store says the history this client is on: nothing it knows is of another one
+  const history = await writeHistoryOf(storeDoc)
+  let appends = 0
   const connection: StateSyncLogConnection = {
     ...inner,
-    commit: async (args) => {
-      commits++
-      if (commits === 1 || commits === 3) throw new StateSyncLogError("historyMismatch")
-      return inner.commit(args)
+    append: async () => {
+      appends++
+      throw new StateSyncLogError(appends < 10 ? "historyMismatch" : "unavailable", undefined, {
+        history,
+      })
     },
   }
   const doc = await loadDoc<State>({ connection, autoCommit: false })
-  // the edits are another client's
-  const writer = await loadDoc<State>({
-    connection: store.doc("x").createConnection(),
-    autoCommit: false,
+  update(() => {
+    draft(doc).items.push("refused")
   })
-  const seen: StateSyncLogStatus["connection"][] = []
-  doc.subscribeStatus((status) => {
-    seen.push(status.connection)
-  })
-  const commit = async (item: string) => {
-    update(() => {
-      draft(writer).items.push(item)
-    })
-    await writer.whenSynced()
-    await settle()
-    await doc.commit()
-  }
+  await settle()
 
-  await commit("a")
-  expect(commits).toBe(2)
-  await commit("b")
-
-  expect(commits).toBe(4)
-  expect(seen).not.toContain("offline")
-  expect(doc.getSyncedState()).toEqual({ items: ["a", "b"] })
-  writer.dispose()
+  expect(appends).toBe(1)
+  expect(doc.getStatus()).toMatchObject({ connection: "offline", stopped: null })
+  expect(doc.getStatus().pendingTxs).toBe(1)
   doc.dispose()
   store.dispose()
 })

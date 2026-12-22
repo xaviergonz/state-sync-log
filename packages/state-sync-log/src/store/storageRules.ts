@@ -31,10 +31,13 @@ function checkVersion(version: number, requiredVersion: number): void {
   }
 }
 
+/** What a call for another incarnation of the document than the one it has is told. */
+export const OTHER_INCARNATION = "the document is of another incarnation"
+
 /**
  * A write (`append`, `commit`, `putBlobs`, `touchBlobs`) is taken only for the generation the
  * storage currently holds and the incarnation the document has: for another one it fails with
- * "historyMismatch". Returns the document.
+ * "historyMismatch", which says the history the storage is on. Returns the document.
  *
  * @param storedGeneration The generation the storage holds, if any.
  * @param doc The document, if it exists: of it, only its incarnation is looked at.
@@ -44,11 +47,17 @@ export function checkHistory<D extends { incarnation: string }>(
   doc: D | undefined,
   history: StateSyncLogHistory
 ): D {
-  if (storedGeneration !== history.generation) {
-    throw new StateSyncLogError("historyMismatch", "the store is of another generation")
-  }
+  const mismatch = (what: string) =>
+    new StateSyncLogError("historyMismatch", what, {
+      // a storage that holds no generation yet says nothing of one
+      history:
+        typeof storedGeneration === "string"
+          ? { generation: storedGeneration, incarnation: doc?.incarnation ?? null }
+          : undefined,
+    })
+  if (storedGeneration !== history.generation) throw mismatch("the store is of another generation")
   if (doc === undefined) throw new StateSyncLogError("notFound")
-  checkIncarnation(doc.incarnation, history.incarnation)
+  if (doc.incarnation !== history.incarnation) throw mismatch(OTHER_INCARNATION)
   return doc
 }
 
@@ -58,7 +67,7 @@ export function checkHistory<D extends { incarnation: string }>(
  */
 export function checkIncarnation(incarnation: string, expected: string | null | undefined): void {
   if (expected !== undefined && incarnation !== expected) {
-    throw new StateSyncLogError("historyMismatch", "the document is of another incarnation")
+    throw new StateSyncLogError("historyMismatch", OTHER_INCARNATION)
   }
 }
 
@@ -81,8 +90,8 @@ export function checkNotBelowHead(version: number, code: number): void {
 }
 
 /**
- * What an append does (`StateSyncLogStoreStorage.append`): an answer with nothing to write, or
- * the entries to write, and what the writer is remembered with afterwards.
+ * What an append does (`StateSyncLogStoreStorage.append`), as it is answered: when it has
+ * entries, they are to be written, and the session is remembered with the receipt.
  *
  * @param writer What the document remembers of the session, if it does.
  */
@@ -90,9 +99,7 @@ export function planAppend(
   doc: StoredDoc,
   args: StateSyncLogStorageAppendArgs,
   writer: StateSyncLogReceipt | undefined
-):
-  | { answer: StateSyncLogStorageAppendResult }
-  | { entries: StateSyncLogEntry[]; receipt: StateSyncLogReceipt } {
+): StateSyncLogStorageAppendResult {
   if (args.entries.length === 0) {
     throw new StateSyncLogError("invalidValue", "append requires at least one entry")
   }
@@ -101,20 +108,19 @@ export function planAppend(
     throw new StateSyncLogError("unavailable", "the document is being upgraded")
   }
   const { client, firstSeq } = args
-  const headVersion = doc.headVersion
+  const { headVersion, sweptIndex } = doc
   let skipped = 0
   if (writer === undefined) {
-    if (args.baseIndex < doc.sweptIndex) {
-      return { answer: { kind: "expired", sweptIndex: doc.sweptIndex, headVersion } }
+    // it cannot tell whether it has them: it may have forgotten their session
+    if (args.baseIndex < sweptIndex) {
+      return { entries: [], receipt: null, sweptIndex, headVersion }
     }
   } else {
     const receipt = { seq: writer.seq, index: writer.index }
-    if (firstSeq > writer.seq + 1) {
-      return { answer: { kind: "outOfSequence", receipt, headVersion } }
-    }
+    // one before them is missing, or it has them all: nothing is written
     skipped = Math.min(writer.seq + 1 - firstSeq, args.entries.length)
-    if (skipped === args.entries.length) {
-      return { answer: { kind: "ok", entries: [], receipt, headVersion } }
+    if (firstSeq > writer.seq + 1 || skipped === args.entries.length) {
+      return { entries: [], receipt, sweptIndex, headVersion }
     }
   }
   const entries: StateSyncLogEntry[] = []
@@ -127,7 +133,7 @@ export function planAppend(
     })
   }
   const receipt = { seq: firstSeq + args.entries.length - 1, index: doc.lastIndex + entries.length }
-  return { entries, receipt }
+  return { entries, receipt, sweptIndex, headVersion }
 }
 
 /**

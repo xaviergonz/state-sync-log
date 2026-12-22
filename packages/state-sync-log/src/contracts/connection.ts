@@ -204,10 +204,14 @@ export type StateSyncLogSyncResult =
       incarnation: string
       /**
        * True if this connection may only read, so that a client knows it is a reader before
-       * trying. The connection fills it in, not the storage.
+       * trying. The connection fills it in, not the storage. A connection that refuses writes
+       * with "unauthorized" says true.
        */
       readOnly?: boolean
-      /** The largest entry the store takes, in bytes. Missing means the default, 1 MB. */
+      /**
+       * The largest entry the store takes, in bytes: the one a "tooLarge" refusal of an append
+       * says. Missing means the default, 1 MB.
+       */
       maxEntryBytes?: number
       /**
        * The largest ephemeral value the store takes, in bytes. Missing means the default, 8 KB.
@@ -267,19 +271,21 @@ export type StateSyncLogAppendArgs = StateSyncLogHistory & {
   entries: Uint8Array[]
 }
 
-export type StateSyncLogAppendResult =
-  /**
-   * Every tx of the call is in the log: the ones that were not there were appended, in order,
-   * and the ones that were are not there twice.
-   */
-  | { kind: "ok"; receipt: StateSyncLogReceipt; headVersion: number }
-  /** A tx of that session before the first one of the call is missing: nothing was written. */
-  | { kind: "outOfSequence"; receipt: StateSyncLogReceipt; headVersion: number }
-  /**
-   * The log knows nothing of that session, and what it knew of sessions that wrote after
-   * `baseIndex` was forgotten: it cannot tell whether it has these txs. Nothing was written.
-   */
-  | { kind: "expired"; sweptIndex: number; headVersion: number }
+/**
+ * What the log has of the session of an append once the call is done, as a `sync` would say
+ * it. The txs of the call it took were appended, in order, and the ones it had are not there
+ * twice. It takes none when one of that session before the first of the call is missing (the
+ * receipt is behind the call), nor when it knows nothing of that session and what it knew of
+ * sessions that wrote after `baseIndex` was forgotten (no receipt): it cannot tell whether it
+ * has them.
+ */
+export type StateSyncLogAppendResult = {
+  /** The last tx the log has of that session: null when it has none. */
+  receipt: StateSyncLogReceipt | null
+  /** As in `sync`: up to where the log may hold txs of sessions it has forgotten. */
+  sweptIndex: number
+  headVersion: number
+}
 
 /** What a `commit` writes, with what an `append` says of its writer. */
 export type StateSyncLogCommitArgs = StateSyncLogHistory & {
@@ -367,9 +373,17 @@ export type StateSyncLogEphemeralMembership = {
  * other writes.
  *
  * A connection does not outlive the server it talks to in silence: when the server stops, the
- * calls in flight fail and a "disconnected" push is given. The server that answers afterwards
+ * calls in flight fail and a "disconnected" push is given, before the "behind" of whatever
+ * comes back. The document takes the failure of a call made before a "disconnected" for
+ * nothing, and that of a call answered after a "behind" alone for the word of the server that
+ * answers it. The server that answers afterwards
  * may hold other data (a restored backup), and the document finds out with its next `sync`,
  * which says which generation the store is of and which incarnation the document is of.
+ *
+ * What a `sync` says of writes is what the connection does with them: one that refuses writes
+ * with "unauthorized" says `readOnly: true` in it, and the limit a "tooLarge" refusal says
+ * (`maxEntryBytes`) is the one it says. The document reads after either refusal and goes by
+ * the read: a connection whose reads say otherwise makes it write and read again without end.
  */
 export interface StateSyncLogConnection {
   readonly docId: string
@@ -454,7 +468,8 @@ export interface StateSyncLogConnection {
    * is pushed everything that gets in the log of the document, in the order of the log and
    * whoever wrote it: the entries a connection appends and the head it commits are pushed to
    * its own listeners as to the rest, before the call is answered when the transport keeps
-   * the order.
+   * the order. It does not throw because the server cannot be reached: the `sync` that comes
+   * next says so, and the pushes start with the connection.
    */
   subscribe(listener: (push: StateSyncLogPush) => void): () => void
 

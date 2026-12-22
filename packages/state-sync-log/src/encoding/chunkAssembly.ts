@@ -192,6 +192,15 @@ function refsIn(raw: unknown, want: (key: unknown) => void): void {
   }
 }
 
+/** Takes out of `kept` the chunks that name the one under `key`. */
+function dropNaming(kept: Map<string, unknown>, key: string): void {
+  for (const [parent, raw] of kept) {
+    refsIn(raw, (named) => {
+      if (named === key) kept.delete(parent)
+    })
+  }
+}
+
 /**
  * How many calls for chunks are in course at a time, and how many chunks each asks for at most.
  * Few of each: every answer has to arrive within the time a call may take, on a slow link too.
@@ -202,8 +211,10 @@ const CHUNKS_PER_DOWNLOAD = 64
 /**
  * Builds the value a head names from its chunks: no op is applied and no validator runs.
  * `fetchChunks` is asked once for each chunk that neither `local` nor `kept` holds, many in each
- * call and a couple of calls at a time. Validated fetches are added to `kept` for retries; on
- * corruption or hash mismatch, chunks added during this call are rolled back from `kept`.
+ * call and a couple of calls at a time. What is fetched is added to `kept` for retries, also what
+ * comes once the call failed. What may be wrong is taken out of it: the chunks that name one that
+ * is missing, and all of them when the value built is not the one its key names, since nothing
+ * says then which chunk is wrong.
  * Fails with "unavailable" if a chunk is missing or the result does not hash to its key.
  */
 export async function assembleChunks(
@@ -212,14 +223,11 @@ export async function assembleChunks(
   local?: LocalChunks,
   kept?: Map<string, unknown>
 ): Promise<StateSyncLogJSONValue> {
-  const added: string[] = []
-  const find = await fetchAll(rootKey, fetchChunks, local, kept, added)
+  const find = await fetchAll(rootKey, fetchChunks, local, kept)
   try {
     return assembleFrom(rootKey, find)
   } catch (error) {
-    if (kept !== undefined) {
-      for (const key of added) kept.delete(key)
-    }
+    kept?.clear()
     throw error
   }
 }
@@ -238,8 +246,7 @@ function fetchAll(
   rootKey: string,
   fetchChunks: FetchChunks,
   local?: LocalChunks,
-  kept?: Map<string, unknown>,
-  added?: string[]
+  kept?: Map<string, unknown>
 ): Promise<(key: string) => Found> {
   /** The parsed text of each chunk fetched. A key is in it from the moment it is asked for. */
   const fetched = new Map<string, unknown>()
@@ -275,20 +282,24 @@ function fetchAll(
         running++
         fetchChunks(keys).then((texts) => {
           running--
-          if (failed) return
+          // also once another call failed: what came is kept for the next time
           try {
             if (!Array.isArray(texts) || texts.length === 0 || texts.length > keys.length) {
               throw corrupt()
             }
+            const missing = keys.filter((_, i) => texts[i] === null)
             texts.forEach((text, i) => {
+              if (text === null) return
               const raw = parseChunk(keys[i], text)
               fetched.set(keys[i], raw)
-              if (kept !== undefined && !kept.has(keys[i])) {
-                kept.set(keys[i], raw)
-                added?.push(keys[i])
-              }
               refsIn(raw, want)
+              kept?.set(keys[i], raw)
             })
+            if (missing.length > 0) {
+              // those that name it may be wrong: they are asked for again too
+              if (kept) for (const key of missing) dropNaming(kept, key)
+              throw new ChunkMissingError(missing[0])
+            }
             // what the answer left out is asked for again
             for (let i = texts.length; i < keys.length; i++) queue.push(keys[i])
           } catch (error) {

@@ -7,7 +7,7 @@ import {
   type StateSyncLogTx,
   update,
 } from "../../src/index"
-import { createTestStore, settle } from "../utils"
+import { createTestStore, readOnlyWhile, settle } from "../utils"
 
 // A handler of the document is synchronous, but a listener it calls can edit, commit, ask to
 // read again or dispose of the document. The rules that keep that from being an interleaving
@@ -193,11 +193,7 @@ describe("what a listener asks for from inside a handler", () => {
     // it hears no pushes: what others write comes with the answer to a read
     connection.subscribe = () => () => {}
     let denied = false
-    const { sync } = connection
-    connection.sync = async (args) => {
-      const answer = await sync(args)
-      return denied && answer.kind === "ok" ? { ...answer, readOnly: true } : answer
-    }
+    connection.sync = readOnlyWhile(connection.sync, () => denied)
     const doc = await load(connection)
     const other = await load()
     update(() => {

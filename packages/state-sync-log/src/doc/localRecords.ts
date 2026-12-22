@@ -2,7 +2,6 @@ import {
   STORE_LIMIT_KEYS,
   type StateSyncLogEntry,
   type StateSyncLogHistory,
-  type StateSyncLogReceipt,
   type StoreLimits,
 } from "../contracts/connection"
 import { utf8Decoder, utf8Encoder } from "../encoding/utf8"
@@ -65,17 +64,6 @@ export type LocalKey =
   | { kind: "outbox"; history: string; client: string; seq: number }
 
 /**
- * What the store said of the authors it was asked about in the `sync` answer that brought a
- * head: the receipt of each one, null for one it has nothing of, and up to where its log may
- * hold txs of authors it has forgotten. Of that answer only: a receipt of an earlier one says
- * nothing of what got in since, which the head may cover (algorithm.md section 6).
- */
-export type LocalHeadReceipts = {
-  sweptIndex: number
-  clients: [client: string, receipt: StateSyncLogReceipt | null][]
-}
-
-/**
  * What the record of a head in the local copy holds, besides the version of the head, which is
  * in its key: the head as the store announced it, and what the server let the session that
  * wrote it do, so that the next open knows without the network. The limits of the store are
@@ -90,8 +78,6 @@ export type LocalHead = Partial<StoreLimits> & {
   through: number
   /** The server said this client may not write. */
   readOnly?: true
-  /** Nothing when the head did not come in a `sync` answer. */
-  receipts?: LocalHeadReceipts
   /**
    * The authors the session that wrote the record knew the head not to cover from a tx on,
    * with the number of that tx: the ones of the txs it was showing as pending, which it had
@@ -171,18 +157,6 @@ export function encodeLocalHead(head: LocalHead): Uint8Array {
   return utf8Encoder.encode(JSON.stringify({ format: HEAD_FORMAT, ...head }))
 }
 
-function isReceipts(value: unknown): value is LocalHeadReceipts {
-  if (typeof value !== "object" || value === null) return false
-  const { sweptIndex, clients } = value as { [K in keyof LocalHeadReceipts]?: unknown }
-  if (!isCount(sweptIndex) || !Array.isArray(clients)) return false
-  return clients.every((one: unknown) => {
-    if (!Array.isArray(one) || one.length !== 2 || typeof one[0] !== "string") return false
-    const receipt = one[1] as Partial<StateSyncLogReceipt> | null
-    if (receipt === null) return true
-    return typeof receipt === "object" && isCount(receipt.seq, 1) && isCount(receipt.index, 1)
-  })
-}
-
 function isUncovered(value: unknown): value is NonNullable<LocalHead["uncovered"]> {
   if (!Array.isArray(value)) return false
   return value.every(
@@ -201,7 +175,6 @@ function isLocalHead(value: unknown): value is LocalHead {
   for (const key of STORE_LIMIT_KEYS) {
     if (head[key] !== undefined && !isCount(head[key], 1)) return false
   }
-  if (head.receipts !== undefined && !isReceipts(head.receipts)) return false
   if (head.uncovered !== undefined && !isUncovered(head.uncovered)) return false
   return true
 }

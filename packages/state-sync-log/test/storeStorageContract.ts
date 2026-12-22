@@ -38,6 +38,17 @@ async function failureOf(promise: Promise<unknown>): Promise<{ code: string; mes
   return { code: "no error", message: "" }
 }
 
+/** All that a refusal says, but for its `message`: each storage words its own. */
+async function refusalOf(promise: Promise<unknown>) {
+  const error = await promise.then(
+    () => null,
+    (error: unknown) => error
+  )
+  if (!(error instanceof StateSyncLogError)) throw error ?? new Error("it was not refused")
+  const { code, requiredVersion, maxEntryBytes, history } = error
+  return { code, requiredVersion, maxEntryBytes, history }
+}
+
 /** What `readLog` gives of the log. */
 type LogRead =
   /** A gapless run starting at `after + 1`. */
@@ -78,9 +89,9 @@ function entriesOf(result: LogRead): StateSyncLogEntry[] {
   return result.entries
 }
 
-/** What an append that was taken appended. */
+/** What an append that wrote something appended. */
 export function appendedBy(result: StateSyncLogStorageAppendResult): StateSyncLogEntry[] {
-  if (result.kind !== "ok") throw new Error(`expected an append that is taken, got ${result.kind}`)
+  if (result.entries.length === 0) throw new Error("expected an append that writes, got none")
   return result.entries
 }
 
@@ -278,7 +289,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         const commit = (version: number) => storage.commit("doc", { ...commitArgs(1, 0), version })
 
         // from an older one it says which one it takes; a newer one reads again
-        expect(await failureOf(write(1))).toMatchObject({ code: "versionRequired" })
+        expect(await refusalOf(write(1))).toEqual({ code: "versionRequired", requiredVersion: 2 })
         expect(await codeOf(write(3))).toBe("unavailable")
         expect(await codeOf(commit(1))).toBe("versionRequired")
         expect(await codeOf(commit(3))).toBe("unavailable")
@@ -288,7 +299,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           lastIndex: 0,
         })
 
-        expect(await write(2)).toMatchObject({ kind: "ok", receipt: { index: 1 } })
+        expect(await write(2)).toMatchObject({ receipt: { index: 1 } })
         const result = await commit(2)
         expect(result.ok).toBe(true)
         expect(result.head).toMatchObject({
@@ -302,17 +313,11 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
       it("says which version it requires to a write from an older one", async () => {
         const { storage } = await setup()
         await createDoc(storage, "doc", { version: 3 })
-        const refusals: unknown[] = []
-        await storage
-          .append("doc", by({ entries: [bytes(1)], now: 1000, version: 2 }))
-          .catch((error) => refusals.push(error))
-        await storage
-          .commit("doc", { ...commitArgs(1, 0), version: 2 })
-          .catch((error) => refusals.push(error))
-        expect(refusals).toMatchObject([
-          { code: "versionRequired", requiredVersion: 3 },
-          { code: "versionRequired", requiredVersion: 3 },
-        ])
+        const refusal = { code: "versionRequired", requiredVersion: 3 }
+        const append = by({ entries: [bytes(1)], now: 1000, version: 2 })
+        expect(await refusalOf(storage.append("doc", append))).toEqual(refusal)
+        const commit = { ...commitArgs(1, 0), version: 2 }
+        expect(await refusalOf(storage.commit("doc", commit))).toEqual(refusal)
       })
 
       it("never requires a version lower than the one its head is of", async () => {
@@ -443,24 +448,25 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
       it("refuses an append, a commit and blobs for another incarnation, and writes nothing", async () => {
         const storage = await setupDoc()
         const append = by({ ...other, version: 1, entries: [bytes(1)], now: 1000 })
-        expect(await failureOf(storage.append("doc", append))).toEqual({
+        // each refusal says the history the storage is on, and nothing else
+        const refusal = {
           code: "historyMismatch",
-          message: "the document is of another incarnation",
-        })
-        expect(await codeOf(storage.commit("doc", { ...commitArgs(1, 0), ...other }))).toBe(
-          "historyMismatch"
-        )
-        const put = putBlobs(storage, "doc", [{ key: "key", bytes: bytes(1) }], 9000, other)
-        expect(await codeOf(put)).toBe("historyMismatch")
-        expect(await codeOf(touchBlobs(storage, "doc", [ROOT], 9000, other))).toBe(
-          "historyMismatch"
-        )
+          history: { generation: GENERATION, incarnation: INCARNATION },
+        }
+        const blobs = [{ key: "key", bytes: bytes(1) }]
+        for (const write of [
+          () => storage.append("doc", append),
+          () => storage.commit("doc", { ...commitArgs(1, 0), ...other }),
+          () => putBlobs(storage, "doc", blobs, 9000, other),
+          () => touchBlobs(storage, "doc", [ROOT], 9000, other),
+        ]) {
+          expect(await refusalOf(write())).toEqual(refusal)
+        }
 
         expect(await storage.getHead("doc")).toMatchObject({ headVersion: 1, lastIndex: 0 })
         expect(await storage.getBlob("doc", "key")).toBeNull()
         // the writer was not remembered either: its first tx is still new
         expect(await storage.append("doc", { ...append, ...HISTORY })).toMatchObject({
-          kind: "ok",
           receipt: { index: 1, seq: 1 },
         })
       })
@@ -564,7 +570,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         expect(await codeOf(appendTo(storage, 1))).toBe("historyMismatch")
         expect(
           await storage.append("doc", by({ ...other, version: 1, entries: [bytes(9)], now: 1000 }))
-        ).toMatchObject({ kind: "ok", receipt: { index: 3 } })
+        ).toMatchObject({ receipt: { index: 3 } })
         await putBlobs(storage, "doc", [{ key: "next", bytes: bytes(2) }], 9000, other)
         expect(await storage.getBlob("doc", "next")).toEqual(bytes(2))
       })
@@ -593,7 +599,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
             by({ version: 1, client: "a", entries: [bytes(1), bytes(2)], now: 1100 })
           )
         ).toEqual({
-          kind: "ok",
+          sweptIndex: 0,
           entries: first,
           receipt: { seq: 2, index: 2 },
           headVersion: 1,
@@ -613,7 +619,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
             })
           )
         ).toEqual({
-          kind: "ok",
+          sweptIndex: 0,
           entries: second,
           receipt: { seq: 7, index: 3 },
           headVersion: 1,
@@ -822,12 +828,12 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         await write(storage, "a", 1, 3)
         // the same append again, as after an answer that was lost; and part of it
         expect(await write(storage, "a", 1, 3, { now: 5000 })).toEqual({
-          kind: "ok",
+          sweptIndex: 0,
           entries: [],
           receipt: { seq: 3, index: 3 },
           headVersion: 1,
         })
-        expect(await write(storage, "a", 2, 1)).toMatchObject({ kind: "ok", entries: [] })
+        expect(await write(storage, "a", 2, 1)).toMatchObject({ entries: [] })
         expect(await storage.getHead("doc")).toMatchObject({ lastIndex: 3 })
         expect(await seqsOf(storage)).toEqual(["a:1", "a:2", "a:3"])
       })
@@ -843,7 +849,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
             by({ version: 1, client: "a", firstSeq: 2, entries, now: 1500 })
           )
         ).toEqual({
-          kind: "ok",
+          sweptIndex: 0,
           entries: [
             { index: 4, client: "a", seq: 3, bytes: bytes(3) },
             { index: 5, client: "a", seq: 4, bytes: bytes(4) },
@@ -858,8 +864,9 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         const storage = await setupDoc()
         await write(storage, "a", 1, 2)
         expect(await write(storage, "a", 4, 2)).toEqual({
-          kind: "outOfSequence",
+          entries: [],
           receipt: { seq: 2, index: 2 },
+          sweptIndex: 0,
           headVersion: 1,
         })
         expect(await storage.getHead("doc")).toMatchObject({ lastIndex: 2 })
@@ -869,7 +876,6 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         })
         // the one that follows is taken
         expect(await write(storage, "a", 3)).toMatchObject({
-          kind: "ok",
           receipt: { seq: 3, index: 3 },
         })
       })
@@ -877,13 +883,12 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
       it("lets a session it does not know start at any number", async () => {
         const storage = await setupDoc()
         expect(await write(storage, "a", 40, 2, { baseIndex: 0 })).toMatchObject({
-          kind: "ok",
           receipt: { seq: 41, index: 2 },
         })
         expect(await seqsOf(storage)).toEqual(["a:40", "a:41"])
         // from then on it is known: what comes before is in the log, as far as it can tell
-        expect(await write(storage, "a", 1, 3)).toMatchObject({ kind: "ok", entries: [] })
-        expect(await write(storage, "a", 43)).toMatchObject({ kind: "outOfSequence" })
+        expect(await write(storage, "a", 1, 3)).toMatchObject({ entries: [] })
+        expect(await write(storage, "a", 43)).toMatchObject({ entries: [], receipt: { seq: 41 } })
       })
 
       it("says what it has of the sessions it is asked about, in their order", async () => {
@@ -926,7 +931,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
 
         // whether the log has the txs of a session it does not know, written on a log that
         // ends before that index, it cannot tell
-        const expired = { kind: "expired", sweptIndex: 4, headVersion: 2 }
+        const expired = { entries: [], receipt: null, sweptIndex: 4, headVersion: 2 }
         expect(await write(storage, "old", 3, 1, { baseIndex: 3 })).toEqual(expired)
         expect(await write(storage, "new", 1, 1, { baseIndex: 0 })).toEqual(expired)
         expect(await storage.getHead("doc")).toMatchObject({ lastIndex: 7 })
@@ -936,12 +941,10 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         })
         // written on a log that has it: they are not in the log
         expect(await write(storage, "new", 1, 1, { baseIndex: 4, now: 2500 })).toMatchObject({
-          kind: "ok",
           receipt: { seq: 1, index: 8 },
         })
         // and one it knows is never asked where it wrote
         expect(await write(storage, "recent", 2, 1, { baseIndex: 0, now: 2500 })).toMatchObject({
-          kind: "ok",
           receipt: { seq: 2, index: 9 },
         })
 
@@ -975,7 +978,6 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         })
         // written on a log older than any write: still taken, as nothing was forgotten
         expect(await write(storage, "new", 1, 1, { baseIndex: 0 })).toMatchObject({
-          kind: "ok",
           receipt: { seq: 1, index: 4 },
         })
       })
@@ -1004,7 +1006,10 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
 
         // the one the storage holds is the one that counts, when it is replaced too
         await storage.generation({ candidate: "replaced", replace: true })
-        expect(await codeOf(write(storage, "a", 2))).toBe("historyMismatch")
+        expect(await refusalOf(write(storage, "a", 2))).toEqual({
+          code: "historyMismatch",
+          history: { generation: "replaced", incarnation: INCARNATION },
+        })
         expect(await codeOf(storage.commit("doc", { ...commitArgs(1, 1), keep: ["key"] }))).toBe(
           "historyMismatch"
         )
@@ -1022,7 +1027,6 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         expect(await storage.getBlob("doc", "key")).toBeNull()
 
         expect(await write(storage, "a", 2, 1, { generation: "replaced" })).toMatchObject({
-          kind: "ok",
           receipt: { seq: 2, index: 2 },
         })
         const commit = { ...commitArgs(1, 2), generation: "replaced" }
@@ -1045,7 +1049,6 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         await createDoc(storage, "doc")
         expect(await known(storage, "a", "c")).toEqual({ receipts: [null, null], sweptIndex: 0 })
         expect(await write(storage, "c", 1, 1, { baseIndex: 0 })).toMatchObject({
-          kind: "ok",
           receipt: { seq: 1, index: 1 },
         })
       })
@@ -1071,9 +1074,10 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           ],
           headVersion: 2,
         })
-        expect(await write(reopened, "a", 1, 2)).toMatchObject({ kind: "ok", entries: [] })
+        expect(await write(reopened, "a", 1, 2)).toMatchObject({ entries: [] })
         expect(await write(reopened, "old", 3, 1, { baseIndex: 1 })).toMatchObject({
-          kind: "expired",
+          entries: [],
+          receipt: null,
         })
       })
     })
@@ -1571,7 +1575,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         expect(await storage.getBlob("doc", "blob")).toBeNull()
 
         // the log is open again, to the version of its head, and commits are as ever
-        expect(await write(storage, 2)).toMatchObject({ kind: "ok", receipt: { seq: 1, index: 3 } })
+        expect(await write(storage, 2)).toMatchObject({ receipt: { seq: 1, index: 3 } })
         await storage.append("doc", by({ version: 2, entries: [bytes(8)], now: 1500 }))
         expect(await storage.commit("doc", { ...commitArgs(2, 3), version: 2 })).toMatchObject({
           ok: true,
@@ -1608,7 +1612,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           incarnation: INCARNATION,
         })
         expect(await codeOf(write(storage, 2))).toBe("unavailable")
-        expect(await write(storage, 1)).toMatchObject({ kind: "ok", receipt: { index: 3 } })
+        expect(await write(storage, 1)).toMatchObject({ receipt: { index: 3 } })
         expect(await storage.commit("doc", commitArgs(1, 1))).toMatchObject({
           ok: true,
           head: { version: 1, through: 1, lastIndex: 3 },
@@ -1629,7 +1633,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         expect((await upgrading.commit("doc", { ...commitArgs(1, 1), version: 2 })).ok).toBe(true)
         const upgraded = await reopen()
         expect(await upgraded.getHead("doc")).toMatchObject({ version: 2, requiredVersion: 2 })
-        expect(await write(upgraded, 2)).toMatchObject({ kind: "ok" })
+        expect(await write(upgraded, 2)).toMatchObject({ entries: [{ seq: 1 }] })
       })
     })
 

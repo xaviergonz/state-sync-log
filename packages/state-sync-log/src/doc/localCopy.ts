@@ -65,17 +65,11 @@ type DiskPhase =
   | { kind: "idle" }
   /** Something was queued in this turn: it is written in a microtask. */
   | { kind: "scheduled" }
-  | {
-      kind: "writing"
-      /** What it writes was dropped meanwhile: it is not tried again, and says nothing. */
-      fenced: boolean
-      batch: QueuedLocalWrite[]
-    }
+  | { kind: "writing"; batch: QueuedLocalWrite[] }
   /** The last write failed: the queue waits to be tried again. */
   | { kind: "retrying"; timer: ReturnType<typeof setTimeout> }
   /** Given up for this session: nothing more is written. */
   | { kind: "failed" }
-type DiskWrite = Extract<DiskPhase, { kind: "writing" }>
 
 /** What the queue needs of the document it writes for. */
 type Host = {
@@ -88,6 +82,12 @@ type Host = {
   history(): string
   reportFault(fault: StateSyncLogFault): void
   disposed(): boolean
+  /**
+   * The document ended because it was deleted or its history was replaced: what is being
+   * written is of a document that is gone, and it is not tried again, nor written if it has not
+   * got to the disk yet (`fence`).
+   */
+  fenced(): boolean
   /** Monotonic outbox timestamp for this document (defaults to shared clock). */
   stamp?(): number
 }
@@ -135,7 +135,7 @@ export class LocalCopy {
 
   /** Queues a write. It goes in a microtask, with whatever else is queued by then. */
   queue(write: QueuedLocalWrite): void {
-    if (this.phase.kind === "failed") return
+    if (this.phase.kind === "failed" || this.host.fenced()) return
     this.writes.push(write)
     // otherwise whatever is going on takes it when it ends
     if (this.phase.kind !== "idle") return
@@ -156,13 +156,12 @@ export class LocalCopy {
     }
     // known before anything is queued: from the local copy, or from the store
     const history = this.host.history()
-    const write: DiskWrite = { kind: "writing", fenced: false, batch }
-    this.phase = write
-    this.writeBatch(batch, history, write)
+    this.phase = { kind: "writing", batch }
+    this.writeBatch(batch, history)
   }
 
   /** A batch was written, or could not be: the next one goes, or this one is tried again. */
-  private onWritten(batch: QueuedLocalWrite[], write: DiskWrite, result: Outcome<void>): void {
+  private onWritten(batch: QueuedLocalWrite[], result: Outcome<void>): void {
     // the next write can go, whatever became of this one
     this.phase = { kind: "scheduled" }
     if (!("error" in result)) {
@@ -171,7 +170,7 @@ export class LocalCopy {
       return
     }
     this.host.reportFault({ kind: "persistence", error: result.error })
-    if (write.fenced) {
+    if (this.host.fenced()) {
       // what it was writing has been dropped since: it is not written again
       this.flush()
       return
@@ -192,9 +191,10 @@ export class LocalCopy {
   }
 
   /**
-   * Drops what was waiting to be written. The write in course is not tried again if it fails
-   * and writes nothing if it has not got to the disk yet: what they hold is of a history, or of
-   * a document, that is gone. Whatever is asked of the disk after this goes behind that write.
+   * Drops what was waiting to be written, once the host is fenced (`Host.fenced`): the write in
+   * course is not tried again if it fails and writes nothing if it has not got to the disk yet,
+   * as what they hold is of a history, or of a document, that is gone. Whatever is asked of the
+   * disk after this goes behind that write.
    *
    * @returns The keys of the records of txs that were to leave the disk in what is dropped:
    *   the log decided them, or they were handed over, and whoever cleans the copy next is not
@@ -221,8 +221,6 @@ export class LocalCopy {
     if (disk.kind === "retrying") {
       clearTimeout(disk.timer)
       this.phase = { kind: "idle" }
-    } else if (disk.kind === "writing") {
-      disk.fenced = true
     }
     return decided
   }
@@ -285,7 +283,7 @@ export class LocalCopy {
    * stay while there is a head of another history, which may be using them). An entry is
    * written whatever the head is: one the head covers is not read, and goes with the next head.
    */
-  private writeBatch(batch: QueuedLocalWrite[], history: string, write: DiskWrite): void {
+  private writeBatch(batch: QueuedLocalWrite[], history: string): void {
     const whole = batch.findLast(
       (item): item is HeadWrite => item.kind === "head" && item.state !== null
     )
@@ -293,7 +291,7 @@ export class LocalCopy {
     const hasRewrite = batch.some((item) => item.kind === "outboxRewrite")
 
     const plan = (keys: string[]) => {
-      if (write.fenced) return []
+      if (this.host.fenced()) return []
       const writes: StateSyncLogLocalWrite[] = []
       const through = hasHead ? planHeadWrites(batch, whole, history, keys, writes) : -1
       const present = hasRewrite ? new Set(keys) : null
@@ -302,7 +300,7 @@ export class LocalCopy {
     }
     this.local.write(
       hasHead || hasRewrite ? { read: "keys", plan } : { read: "nothing", plan: () => plan([]) },
-      (outcome) => this.onWritten(batch, write, outcome)
+      (outcome) => this.onWritten(batch, outcome)
     )
   }
 

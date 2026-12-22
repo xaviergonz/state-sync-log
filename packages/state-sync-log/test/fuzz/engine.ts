@@ -241,7 +241,7 @@ type Slot = {
 
 /** The phases of a document, which are private to it. */
 type Phases = {
-  sync: { kind: string; next?: string }
+  sync: { kind: string; again?: boolean }
   appending: object | null
 }
 
@@ -250,8 +250,9 @@ type PendingProbe = {
   pending: {
     tx: { client: string; seq: number; ops: StateSyncLogOp[]; ver: number }
     bytes: Uint8Array
-    unresolved: boolean
-    failure: { reason: string } | null
+    placement:
+      | { kind: "unplaced" | "hidden" | "applied" | "outdated" }
+      | { kind: "failed"; reason: string }
   }[]
   bytes: number
 }
@@ -587,7 +588,7 @@ export class Run {
             if (isStateSyncLogError(error)) this.count(`storage ${String(name)}: ${error.code}`)
             throw error
           })
-          if (name === "append" && result.kind === "ok") {
+          if (name === "append") {
             this.ref.record((args[1] as { generation: string }).generation, result.entries)
           }
           if (name === "commit" && result.ok) {
@@ -995,6 +996,12 @@ export class Run {
         if (!this.told.has(tx.id)) throw new Error(`${name} was discarded, and the hook not told`)
         continue
       }
+      if (index === undefined && status.kind === "unknown" && this.told.get(tx.id) === "expired") {
+        // another tab on its disk handed it over, and the later ones of its session got in: their
+        // receipt covers it too, an accepted limit (algorithm.md section 11)
+        this.count("unknown, and handed over as expired by another tab")
+        continue
+      }
       if (index === undefined) throw new Error(`${name} is ${status.kind}, and not in the log`)
       if (status.kind === "unknown") continue
       const { canon } = session.doc as unknown as CanonProbe
@@ -1024,11 +1031,11 @@ export class Run {
   private checkView(session: Session, doc: StateSyncLogDoc<Board>): void {
     const { pending } = (doc as unknown as { outbox: PendingProbe }).outbox
     let view = doc.getSyncedState()
-    for (const { tx, unresolved, failure } of pending) {
-      if (unresolved) continue
+    for (const { tx, placement } of pending) {
+      if (placement.kind === "hidden") continue
       const id = `${tx.client}:${tx.seq}`
       if (this.migrating && session.version === 2 && tx.ver === 1) {
-        if (failure?.reason !== "outdatedVersion") {
+        if (placement.kind !== "outdated") {
           throw new Error(`${session.name}: ${id}, of version 1, applies after a migration`)
         }
         continue
@@ -1041,9 +1048,15 @@ export class Run {
         if (!isStateSyncLogError(error)) throw error
         next = null
       }
+      const failure =
+        placement.kind === "outdated"
+          ? "outdatedVersion"
+          : placement.kind === "failed"
+            ? placement.reason
+            : null
       if ((next === null) !== (failure !== null)) {
         throw new Error(
-          `${session.name}: ${id} ${failure ? `fails (${failure.reason})` : "applies"} in its view, and it ${next === null ? "does not" : "does"} on top of what is before it`
+          `${session.name}: ${id} ${failure ? `fails (${failure})` : "applies"} in its view, and it ${next === null ? "does not" : "does"} on top of what is before it`
         )
       }
       if (next !== null) view = next
@@ -1086,7 +1099,7 @@ export class Run {
     applyIntent(meant, intent, plainKit)
     if (!same(doc.getState(), meant)) {
       throw new Error(
-        `${session.name}: ${intent.kind} (seed ${intent.seed}), ${tx === null ? "no tx" : `${tx.id} ${JSON.stringify((doc as unknown as { outbox: PendingProbe }).outbox.pending.at(-1)?.failure)}`}, shows what the edit does not do: ${difference(doc.getState(), meant)}`
+        `${session.name}: ${intent.kind} (seed ${intent.seed}), ${tx === null ? "no tx" : `${tx.id} ${JSON.stringify((doc as unknown as { outbox: PendingProbe }).outbox.pending.at(-1)?.placement.kind)}`}, shows what the edit does not do: ${difference(doc.getState(), meant)}`
       )
     }
     if (tx === null) {
@@ -1465,7 +1478,8 @@ export class Run {
       const { sync, appending: sending } = (doc as unknown as { life: Phases }).life
       const committing = (doc as unknown as { commits: { phase: { kind: string } } }).commits.phase
       const { phase } = (doc as unknown as { localCopy: { phase: { kind: string } } }).localCopy
-      this.count(`sync ${sync.kind}${sync.kind === "reading" ? ` ${sync.next}` : ""}`)
+      const reading = sync.kind === "reading" ? ` ${sync.again ? "again" : "live"}` : ""
+      this.count(`sync ${sync.kind}${reading}`)
       this.count(`commit ${committing.kind}`)
       this.count(`disk ${phase.kind}`)
       if (sending !== null) this.count("appending")

@@ -41,13 +41,15 @@ interface StateSyncLogStoreStorage {
    * log does not have, in one atomic step:
    *
    * - The document remembers that session, with `seq` as its last one. If `firstSeq` is more
-   *   than `seq + 1`, nothing is written: "outOfSequence". Otherwise the first
+   *   than `seq + 1`, nothing is written (out of sequence). Otherwise the first
    *   `seq + 1 - firstSeq` entries are skipped (the log has them) and the rest appended.
-   * - It does not remember it. If `baseIndex` is lower than `sweptIndex`, nothing is written:
-   *   "expired". Otherwise all of them are appended.
+   * - It does not remember it. If `baseIndex` is lower than `sweptIndex`, nothing is written
+   *   (expired). Otherwise all of them are appended.
    *
    * The ones appended get consecutive indexes, all or none, and the writer is then remembered
    * with the seq and the index of the last one, written at `now`. With none to append nothing changes.
+   * Every case answers with the entries appended, the receipt of the session after the call
+   * (null if the document does not remember it), `sweptIndex` and the head version.
    *
    * Fails with "versionRequired" if `version` is lower than the one the document requires (the
    * error says which one that is, `requiredVersion`), with "unavailable" if it is higher or
@@ -185,11 +187,9 @@ type StateSyncLogStorageSyncResult = {
 
 type StateSyncLogStorageAppendArgs = StateSyncLogAppendArgs & { now: number }
 
-// with "ok", `entries` are the ones it appended: maybe none
-type StateSyncLogStorageAppendResult =
-  | { kind: "ok"; entries: StateSyncLogEntry[]; receipt: StateSyncLogReceipt; headVersion: number }
-  | { kind: "outOfSequence"; receipt: StateSyncLogReceipt; headVersion: number }
-  | { kind: "expired"; sweptIndex: number; headVersion: number }
+// `entries` are the ones it appended (maybe none), and the rest what the document has of the
+// session afterwards (`receipt`: null if nothing), its `sweptIndex` and its head version
+type StateSyncLogStorageAppendResult = StateSyncLogAppendResult & { entries: StateSyncLogEntry[] }
 
 type StateSyncLogStorageCommitArgs = StateSyncLogCommitArgs & {
   dropAt: number
@@ -251,7 +251,9 @@ The contract:
 - **The generation and the incarnation are checked in the transaction that writes.**
   `append`, `commit`, `putBlobs` and `touchBlobs` say the generation and the incarnation they
   are for, and fail with `"historyMismatch"` and write nothing if they are not the ones the
-  storage holds, read in that same transaction. Checked before it, a write for the history
+  storage holds, read in that same transaction. The error says the ones it holds (`history`:
+  the generation, and the incarnation of the document, null for none), so that the client ends
+  at once instead of waiting to read. Checked before it, a write for the history
   before a restore could land in the one after, and the chunks a client uploads for a document
   that was deleted could land in the one created again under its id.
 - **So is the incarnation a `sync` is for.** A `sync` with `expected` looks at the incarnation
@@ -264,7 +266,7 @@ The contract:
   `resetIncarnation` deletes the blobs of the document that are not permanent in the step
   that changes the id: chunks that went up for the old incarnation are not kept by a commit of
   the new one.
-- **"outOfSequence" and "expired" are answers.** They resolve, with nothing written. Only
+- **An append that writes nothing is answered.** It resolves, with no entries. Only
   `"notFound"`, `"versionRequired"`, `"historyMismatch"`, `"missingBlob"`, `"invalidValue"` and
   `"unavailable"` are thrown.
 - **Calls on a document that does not exist fail with `"notFound"`**, except `getHead` (which
@@ -313,36 +315,37 @@ class PostgresStoreStorage implements StateSyncLogStoreStorage {
   ): Promise<StateSyncLogStorageAppendResult> {
     return this.transaction(async (sql) => {
       const [store] = await sql`SELECT generation FROM store`
-      if (store.generation !== generation) {
-        throw new StateSyncLogError("historyMismatch")
-      }
       const [doc] = await sql`
         SELECT last_index, head_version, swept_index, incarnation
         FROM docs WHERE id = ${docId} FOR UPDATE`
+      // the refusal says the history the storage is on
+      const history = { generation: store.generation, incarnation: doc?.incarnation ?? null }
+      if (store.generation !== generation) {
+        throw new StateSyncLogError("historyMismatch", undefined, { history })
+      }
       if (!doc) {
         throw new StateSyncLogError("notFound")
       }
       if (doc.incarnation !== incarnation) {
-        throw new StateSyncLogError("historyMismatch")
+        throw new StateSyncLogError("historyMismatch", undefined, { history })
       }
       // ... "versionRequired" if the document requires a higher version, "unavailable" if it
       // requires a lower one, or one higher than the `version` of its head
       const headVersion = doc.head_version
+      const sweptIndex = doc.swept_index
       const [writer] = await sql`
         SELECT seq, index FROM writers WHERE doc_id = ${docId} AND client = ${client}`
 
       let skip = 0
       if (writer) {
-        if (firstSeq > writer.seq + 1) {
-          return { kind: "outOfSequence", receipt: writer, headVersion }
-        }
         skip = writer.seq + 1 - firstSeq
-        if (skip >= entries.length) {
-          // the log has them all: nothing changes
-          return { kind: "ok", entries: [], receipt: writer, headVersion }
+        if (firstSeq > writer.seq + 1 || skip >= entries.length) {
+          // one before them is missing, or the log has them all: nothing changes
+          return { entries: [], receipt: writer, sweptIndex, headVersion }
         }
-      } else if (baseIndex < doc.swept_index) {
-        return { kind: "expired", sweptIndex: doc.swept_index, headVersion }
+      } else if (baseIndex < sweptIndex) {
+        // it cannot tell whether it has them
+        return { entries: [], receipt: null, sweptIndex, headVersion }
       }
 
       const appended = entries.slice(skip).map((bytes, i) => ({
@@ -355,7 +358,7 @@ class PostgresStoreStorage implements StateSyncLogStoreStorage {
       const receipt = { seq: last.seq, index: last.index }
       // insert `appended`, update last_index, and upsert the writer row with `receipt` and
       // `time: now` ...
-      return { kind: "ok", entries: appended, receipt, headVersion }
+      return { entries: appended, receipt, sweptIndex, headVersion }
     })
   }
   // ...

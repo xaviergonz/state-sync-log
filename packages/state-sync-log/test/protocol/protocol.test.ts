@@ -206,19 +206,35 @@ describe("protocol wire format", () => {
       {
         type: "result",
         id: 2,
-        value: { kind: "ok", receipt: { seq: 5, index: 1 }, headVersion: 1 },
+        value: { receipt: { seq: 5, index: 1 }, sweptIndex: 0, headVersion: 1 },
       },
-      // an append that is refused is answered, as one that is taken
+      // an append that takes nothing is answered as one that takes them
       {
         type: "result",
         id: 9,
-        value: { kind: "outOfSequence", receipt: { seq: 2, index: 7 }, headVersion: 1 },
+        value: { receipt: { seq: 2, index: 7 }, sweptIndex: 3, headVersion: 1 },
       },
-      { type: "result", id: 10, value: { kind: "expired", sweptIndex: 12, headVersion: 1 } },
+      { type: "result", id: 10, value: { receipt: null, sweptIndex: 12, headVersion: 1 } },
       { type: "result", id: 3, value: undefined },
       { type: "result", id: 4, value: null },
       { type: "error", id: 5, code: "notFound", message: undefined },
       { type: "error", id: 6, code: "invalidValue", message: "why" },
+      // what a refusal says of what the client is missing
+      { type: "error", id: 11, code: "tooLarge", message: undefined, maxEntryBytes: 1024 },
+      {
+        type: "error",
+        id: 12,
+        code: "historyMismatch",
+        message: undefined,
+        history: { generation: "g", incarnation: null },
+      },
+      {
+        type: "error",
+        id: 13,
+        code: "historyMismatch",
+        message: "other",
+        history: { generation: "g", incarnation: "i" },
+      },
       {
         type: "push",
         docId: "d",
@@ -232,7 +248,8 @@ describe("protocol wire format", () => {
       { type: "push", docId: "", push: { kind: "behind" } },
       { type: "subscribe", docId: "d", attempt: 3 },
       { type: "unsubscribe", docId: "d" },
-      { type: "refused", docId: "d", attempt: 3, code: "tooLarge" },
+      { type: "refused", docId: "d", attempt: 3, code: "tooLarge", message: undefined },
+      { type: "refused", docId: "d", attempt: 4, code: "unavailable", message: "full" },
     ]
     for (const message of messages) {
       expect(decodeMessage(encodeMessage(message))).toEqual(message)
@@ -377,7 +394,7 @@ describe("protocol calls", () => {
         client: "me",
       })
     )
-    expect(result).toEqual({ kind: "ok", receipt: { seq: 3, index: 3 }, headVersion: 1 })
+    expect(result).toEqual({ receipt: { seq: 3, index: 3 }, sweptIndex: 0, headVersion: 1 })
 
     const read = await readLog(connection, 0, 10)
     expect(read.lastIndex).toBe(3)
@@ -1190,8 +1207,8 @@ describe("protocol with several documents", () => {
     expect(JSON.stringify(sentMessages(link.server))).not.toContain("secret")
 
     expect(await connection.append(await appendArgs(store, [bytes(1)]))).toEqual({
-      kind: "ok",
       receipt: { seq: 1, index: 1 },
+      sweptIndex: 0,
       headVersion: 1,
     })
     expect(attempts).toBe(3)
@@ -1222,7 +1239,7 @@ describe("protocol with several documents", () => {
     const append = async (...values: number[]) => {
       const args = await appendArgs(store.doc(connection.docId), [bytes(...values)])
       const answer = await connection.append(args)
-      if (answer.kind !== "ok") throw new Error("refused")
+      if (answer.receipt === null) throw new Error("refused")
       events.push(`${connection.docId} answer ${answer.receipt.index}`)
     }
     return { append }

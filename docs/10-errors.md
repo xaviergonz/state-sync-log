@@ -49,12 +49,18 @@ With codes, `isStateSyncLogError` narrows `error.code` to them: after
 `"validation" | "opError"`.
 
 Your own code makes one with `new StateSyncLogError(code, message?, options?)`. `message` is
-the code itself if left out, and `options` takes `requiredVersion` (with `"versionRequired"`)
-and `cause`, as any `Error` does:
+the code itself if left out, and `options` takes `requiredVersion` (with `"versionRequired"`),
+`maxEntryBytes` (with `"tooLarge"`, for an entry larger than the store takes), `history` (with
+`"historyMismatch"`: the generation of the store and the incarnation of the document under the
+id, null for none) and `cause`, as any `Error` does:
 
 ```ts
 new StateSyncLogError("unavailable", "the database is down", { cause: error })
 new StateSyncLogError("versionRequired", undefined, { requiredVersion: 3 })
+new StateSyncLogError("tooLarge", undefined, { maxEntryBytes: 256 * 1024 })
+new StateSyncLogError("historyMismatch", undefined, {
+  history: { generation: "g2", incarnation: "i1" },
+})
 ```
 
 The codes are a closed, typed list: a misspelt one does not compile, and the editor completes
@@ -87,16 +93,16 @@ Every code, and where it comes from:
 | `"validation"` | `update`, `emit` | The rules reject the resulting state. `message` is the one given to `failValidation` |
 | `"opError"` | `update`, `emit` | An operation cannot be applied to the current state |
 | `"invalidValue"` | `update`, `emit`; a connection | A value is not valid JSON; an argument has the wrong shape |
-| `"tooLarge"` | `update`, `emit`; a connection; `load` | Bigger than `maxEntryBytes`, or than one of the [fixed limits](./07-server.md#fixed-limits) of the server. From `load`: the channel has 1000 documents in use already |
+| `"tooLarge"` | `update`, `emit`; a connection; `load` | Bigger than `maxEntryBytes`, or than one of the [fixed limits](./07-server.md#fixed-limits) of the server. From `load`: the id of the document is too long |
 | `"outboxFull"` | `update`, `emit` | `maxOutboxBytes` reached |
 | `"readOnly"` | `update`, `emit` | This client may not write |
-| `"stopped"` | `update`, `emit`, `commit`, `whenSynced`, `tx.whenDecided()`, `load` | The document is stopped or disposed (for `load`: disposed while it was loading) |
+| `"stopped"` | `update`, `emit`, `commit`, `whenSynced`, `tx.whenDecided()`, `load` | The document is stopped or disposed (for `load`: disposed while it was loading, or replaced meanwhile by another one, and then it can be loaded again) |
 | `"notFound"` | `load`; the store | The document does not exist |
 | `"unauthorized"` | `load`, `commit`; a connection | The server refuses; a read-only client asked to commit |
-| `"unavailable"` | `load`, `commit({ force: true })`; a connection | The server cannot be reached right now. Also how a store refuses a write that says a newer version than the document requires, and an `append` to a document that is being upgraded |
+| `"unavailable"` | `load`, `commit({ force: true })`; a connection | The server cannot be reached right now, or this client has [1000 documents](./07-server.md#fixed-limits) in use on the channel already (`message` says so): there is room for another once it disposes of one. Also how a store refuses a write that says a newer version than the document requires, and an `append` to a document that is being upgraded |
 | `"alreadyExists"` | `store.createDoc` | There is a document with that id |
 | `"missingBlob"` | A connection, a storage | A commit names a blob that was not uploaded, or its `root` is not a blob that is kept |
-| `"historyMismatch"` | A connection, a storage | A write (`append`, `commit`, `putBlobs`, `touchBlobs`) made for another history of the document than the one there is now: a backup was restored under a connection that stayed up, the document was deleted and created again under its id, or it was restored on its own. Nothing was written. The document reads at once, without waiting, and the read says what became of it. A protocol server also answers it to a write stated for another document than the one it asked `access` for, and to a `getBlobs` when another document is under the id once the blobs are read: the document reads its head again. A `sync` that says the document it is for (`expected`) gets it too under another one: the protocol server asks it again itself, so a client does not see it for a `sync` |
+| `"historyMismatch"` | A connection, a storage | A write (`append`, `commit`, `putBlobs`, `touchBlobs`) made for another history of the document than the one there is now: a backup was restored under a connection that stayed up, the document was deleted and created again under its id, or it was restored on its own. Nothing was written. The error says the history the store is on (`error.history`), and the document ends at once (`stopped: { reason: "historyReplaced" }`); without it, the document waits and reads again, and the read says what became of it. A protocol server also answers it, without a history, to a write stated for another document than the one it asked `access` for, and to a `getBlobs` when another document is under the id once the blobs are read: the document reads its head again. A `sync` that says the document it is for (`expected`) gets it too under another one: the protocol server asks it again itself, so a client does not see it for a `sync` |
 | `"versionRequired"` | `StateSyncLogDoc.load`, a connection | The document requires a newer version than the one of this code (`load` rejects, with that version in `error.requiredVersion`; an `append` or a `commit` that says a lower one is refused), or the server no longer speaks the protocol of this version of the library. A loaded document stops with `stopped: { reason: "versionRequired", requiredVersion }` |
 
 On the server, the same class is what your code throws to refuse a client:

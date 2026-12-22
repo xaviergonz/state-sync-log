@@ -164,6 +164,69 @@ describe("chunks", () => {
     expect(isChunkMissing(caught)).toBe(false)
   })
 
+  it("keeps the chunks that come once another call failed, for the next time", async () => {
+    const value = { cards: cards(20_000) }
+    const root = merkleRoot(value)
+    const { chunks } = store(value)
+    const kept = new Map<string, unknown>()
+    const slow = Promise.withResolvers<void>()
+    let running = 0
+    let before = 0
+    const reading = assembleChunks(
+      root,
+      async (keys) => {
+        // the first time there are two calls at a time, one fails and the other is slow
+        if (++running === 2) {
+          before = kept.size
+          throw new Error("lost")
+        }
+        await new Promise((resolve) => setTimeout(resolve))
+        if (running === 2) await slow.promise
+        running--
+        return keys.map((key) => chunks.get(key) ?? null)
+      },
+      undefined,
+      kept
+    )
+    await expect(reading).rejects.toThrow("lost")
+    expect(kept.size).toBe(before)
+    slow.resolve()
+    await new Promise((resolve) => setTimeout(resolve))
+    expect(kept.size).toBeGreaterThan(before)
+  })
+
+  it.each([
+    0, 0.5, 1,
+  ])("asks again for a missing chunk and those that name it only, however often it is missing (at %d of the value)", async (at) => {
+    const value = { cards: cards(20_000) }
+    const root = merkleRoot(value)
+    const { chunks } = store(value)
+    const leaves = [...chunks.keys()].filter((key) => chunks.get(key)!.includes("Card number"))
+    const missing = leaves[Math.floor((leaves.length - 1) * at)]
+    const naming = [...chunks].filter(([, text]) => text.includes(missing)).map(([key]) => key)
+    const kept = new Map<string, unknown>()
+    let asked: string[] = []
+    const read = (there: (key: string) => boolean) =>
+      assembleChunks(
+        root,
+        async (keys) => {
+          asked.push(...keys)
+          return keys.map((key) => (there(key) ? chunks.get(key)! : null))
+        },
+        undefined,
+        kept
+      )
+    const fails = () => expect(read((key) => key !== missing)).rejects.toSatisfy(isChunkMissing)
+    // the first ones bring the rest
+    for (let i = 0; i < 20; i++) await fails()
+    for (let i = 0; i < 3; i++) {
+      asked = []
+      await fails()
+      expect(new Set(asked)).toEqual(new Set([missing, ...naming]))
+    }
+    expect(await read(() => true)).toStrictEqual(value)
+  })
+
   it("does not poison caller kept cache when Merkle root verification fails", async () => {
     const value = { cards: cards(200) }
     const root = merkleRoot(value)
@@ -174,6 +237,12 @@ describe("chunks", () => {
     const kept = new Map<string, unknown>()
     const tampered = async (key: string) =>
       key === victim ? chunks.get(key)!.replace("Card number", "Card numbex") : chunks.get(key)!
+    await expect(assembleChunks(root, fetchEach(tampered), undefined, kept)).rejects.toMatchObject({
+      code: "unavailable",
+    })
+    expect(kept.has(victim)).toBe(false)
+    // nor when the wrong chunk was in it from an earlier call
+    kept.set(victim, JSON.parse(await tampered(victim)))
     await expect(assembleChunks(root, fetchEach(tampered), undefined, kept)).rejects.toMatchObject({
       code: "unavailable",
     })

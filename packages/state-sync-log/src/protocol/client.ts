@@ -103,8 +103,8 @@ export class StateSyncLogProtocolClient {
   private readonly maxMessageBytes: number
   private readonly joiner = new MessageJoiner(MAX_INCOMING_MESSAGE_BYTES)
   private readonly unsubscribeFromChannel: () => void
-  private state: "open" | "connecting" | "closed"
-  private closed = false
+  /** Where the channel is, as the application says it, or "disposed" for good. */
+  private state: "open" | "connecting" | "closed" | "disposed"
   private lastId = 0
   /** In call order, which is the order the waiting calls are sent in. */
   private readonly pending = new Map<number, PendingCall>()
@@ -127,10 +127,11 @@ export class StateSyncLogProtocolClient {
   private readonly onUnresponsive: (() => void) | undefined
   private readonly heartbeatMs: number
   private heartbeat: ReturnType<typeof setInterval> | undefined
-  /** Something came from the server since the last beat. */
-  private heard = false
-  /** A ping was sent at the last beat. */
-  private pinged = false
+  /**
+   * Since the last beat: something came from the server ("heard"), or nothing did, and a ping
+   * was sent at that beat ("pinged") or none was ("quiet").
+   */
+  private beat: "quiet" | "pinged" | "heard" = "quiet"
   /** The pushes, and the echoes that stand for one, that came on the channel. */
   private pushCount = 0
   /** The sessions that joined the ephemeral state of a document, by `joinKey`. */
@@ -156,7 +157,7 @@ export class StateSyncLogProtocolClient {
     if (this.state === "open") this.startHeartbeat()
 
     this.unsubscribeFromChannel = this.channel.onMessage((received) => {
-      if (this.closed || !isBytes(received)) return
+      if (this.state === "disposed" || !isBytes(received)) return
       if (this.waiting !== null) this.waiting.items.push(received.slice())
       else if (this.receive(received)) this.drainLater((this.waiting = { items: [], head: 0 }))
     })
@@ -168,10 +169,9 @@ export class StateSyncLogProtocolClient {
    * channel itself is not closed: it is whoever made it that closes it.
    */
   dispose(): void {
-    if (this.closed) return
-    this.closed = true
+    if (this.state === "disposed") return
     this.unsubscribeFromChannel()
-    this.notifyClose()
+    this.close("disposed")
     this.listenersByDoc.clear()
     this.attempts.clear()
     this.joins.clear()
@@ -199,7 +199,7 @@ export class StateSyncLogProtocolClient {
   private receive(received: Uint8Array): boolean {
     if (this.state !== "open") return false
     // whatever it is: the channel carries messages
-    this.heard = true
+    this.beat = "heard"
     const bytes = this.joiner.take(received)
     if (bytes === undefined) return false
     const message = decodeMessage(bytes)
@@ -214,6 +214,8 @@ export class StateSyncLogProtocolClient {
         call?.reject(
           new StateSyncLogError(message.code, message.message, {
             requiredVersion: message.requiredVersion,
+            maxEntryBytes: message.maxEntryBytes,
+            history: message.history,
           })
         )
         return true
@@ -247,7 +249,7 @@ export class StateSyncLogProtocolClient {
         break
       }
       case "refused": {
-        const { docId, code } = message
+        const { docId } = message
         // of a subscribe the client took back, or sent again, since: not of the one there is
         if (this.attempts.get(docId) !== message.attempt) break
         this.attempts.delete(docId)
@@ -256,7 +258,9 @@ export class StateSyncLogProtocolClient {
         // takes for up to date a document that will not be kept so. One that loads fails to
         // load, and one that is loaded is told it is not live
         for (const [id, call] of [...this.pending]) {
-          if (call.syncOf === docId) this.settle(id)?.reject(new StateSyncLogError(code))
+          if (call.syncOf === docId) {
+            this.settle(id)?.reject(new StateSyncLogError(message.code, message.message))
+          }
         }
         this.emit(docId, { kind: "disconnected" })
         break
@@ -332,7 +336,7 @@ export class StateSyncLogProtocolClient {
 
   /** The application calls this when its channel goes up. */
   notifyOpen(): void {
-    if (this.closed || this.state === "open") return
+    if (this.state === "disposed" || this.state === "open") return
     this.state = "open"
     // the server of a channel that opens has sent nothing on it
     this.pushCount = 0
@@ -361,8 +365,15 @@ export class StateSyncLogProtocolClient {
 
   /** The application calls this when its channel goes down. */
   notifyClose(): void {
-    if (this.state === "closed") return
-    this.state = "closed"
+    if (this.state === "closed" || this.state === "disposed") return
+    this.close("closed")
+  }
+
+  /** The channel goes down, or the client is disposed of: what was of the channel is dropped. */
+  private close(to: "closed" | "disposed"): void {
+    const was = this.state
+    this.state = to
+    if (was === "closed") return
     this.stopHeartbeat()
     this.stopLifeSignal()
     // nothing of this channel is for the one that opens next: what waited, and a message
@@ -406,18 +417,17 @@ export class StateSyncLogProtocolClient {
     this.stopHeartbeat()
     if (!(this.heartbeatMs > 0)) return
     if (this.beatIdle()) return
-    this.heard = false
-    this.pinged = false
+    this.beat = "quiet"
     this.heartbeat = setInterval(() => {
-      const quiet = !this.heard
-      if (quiet && this.pinged && this.onUnresponsive !== undefined) {
+      if (this.beat === "pinged" && this.onUnresponsive !== undefined) {
         this.stopHeartbeat()
         this.onUnresponsive()
         return
       }
-      this.heard = false
-      this.pinged = this.beatPings() || (quiet && this.onUnresponsive !== undefined)
-      if (this.pinged) this.ping()
+      const quiet = this.beat !== "heard"
+      const ping = this.beatPings() || (quiet && this.onUnresponsive !== undefined)
+      this.beat = ping ? "pinged" : "quiet"
+      if (ping) this.ping()
       // after the last session left, one ping more: it repairs a leave that was lost
       if (this.beatIdle()) this.stopHeartbeat()
     }, this.heartbeatMs)
@@ -464,7 +474,7 @@ export class StateSyncLogProtocolClient {
   ): StateSyncLogEphemeralMembership {
     // the server would refuse it without a word, and the client would join it again at each beat
     checkEphemeralJoin(sessionId, listener)
-    if (this.closed) return { show: () => {}, leave: () => {} }
+    if (this.state === "disposed") return { show: () => {}, leave: () => {} }
     const join: EphemeralJoin = { key: joinKey(docId, sessionId), docId, sessionId, listener }
     const replaced = this.joins.get(join.key)
     this.joins.set(join.key, join)
@@ -563,7 +573,7 @@ export class StateSyncLogProtocolClient {
     args: unknown[],
     append?: Appended
   ): Promise<Result> {
-    if (this.closed || this.state === "closed") {
+    if (this.state === "disposed" || this.state === "closed") {
       return Promise.reject(new StateSyncLogError("unavailable"))
     }
 
@@ -596,7 +606,7 @@ export class StateSyncLogProtocolClient {
   }
 
   private subscribe(docId: string, listener: PushListener): () => void {
-    if (this.closed) return () => {}
+    if (this.state === "disposed") return () => {}
     let listeners = this.listenersByDoc.get(docId)
     if (!listeners) {
       listeners = new Set()

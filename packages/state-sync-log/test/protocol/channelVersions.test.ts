@@ -125,7 +125,6 @@ describe("connections of one channel to one document, on different versions", ()
     })
     expect(upgrade).toMatchObject({ ok: true, head: { version: 2 } })
     expect(await newer.append(await appendArgs(storeDoc, [new Uint8Array([2])], 2))).toMatchObject({
-      kind: "ok",
       receipt: { seq: 1, index: 1 },
     })
     server.dispose()

@@ -71,13 +71,13 @@ describe("StateSyncLogStore", () => {
     storeDoc.createConnection().subscribe((push) => pushes.push(push))
 
     expect(await connection.append(await appendArgs(store, [bytes(1), bytes(2)]))).toEqual({
-      kind: "ok",
       receipt: { seq: 2, index: 2 },
+      sweptIndex: 0,
       headVersion: 1,
     })
     expect(await connection.append(await appendArgs(store, [bytes(3)]))).toEqual({
-      kind: "ok",
       receipt: { seq: 1, index: 3 },
+      sweptIndex: 0,
       headVersion: 1,
     })
 
