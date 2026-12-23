@@ -1,3 +1,4 @@
+import { MAX_BLOB_BATCH } from "../contracts/connection"
 import { StateSyncLogError } from "../contracts/error"
 import type { StateSyncLogJSONRecord, StateSyncLogJSONValue } from "../contracts/json"
 import { copyArray } from "../utils/copyArray"
@@ -113,6 +114,18 @@ function assembleFrom(rootKey: string, find: (key: string) => Found): StateSyncL
     return built instanceof Elements ? built.items : built
   }
 
+  /** Adds what a bucket has, and the buckets written inside it: they are sorted once, by it all. */
+  const takeBucket = (raw: unknown, entries: [string, StateSyncLogJSONValue][]): void => {
+    if (Array.isArray(raw) && raw[0] === TAG_BUCKETS) {
+      for (let i = 1; i < raw.length; i++) takeBucket(raw[i], entries)
+      return
+    }
+    const bucket = build(raw)
+    if (bucket === null || typeof bucket !== "object" || Array.isArray(bucket)) throw corrupt()
+    if (bucket instanceof Elements) throw corrupt()
+    for (const key of Object.keys(bucket)) entries.push([key, bucket[key]])
+  }
+
   const build = (raw: unknown): StateSyncLogJSONValue | Elements => {
     if (raw === null || typeof raw !== "object") return raw as StateSyncLogJSONValue
     if (!Array.isArray(raw)) {
@@ -139,14 +152,7 @@ function assembleFrom(rootKey: string, find: (key: string) => Found): StateSyncL
       }
       case TAG_BUCKETS: {
         const entries: [string, StateSyncLogJSONValue][] = []
-        for (const part of rest) {
-          const bucket = build(part)
-          if (bucket === null || typeof bucket !== "object" || Array.isArray(bucket)) {
-            throw corrupt()
-          }
-          if (bucket instanceof Elements) throw corrupt()
-          for (const key of Object.keys(bucket)) entries.push([key, bucket[key]])
-        }
+        for (const part of rest) takeBucket(part, entries)
         entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
         return Object.fromEntries(entries)
       }
@@ -192,21 +198,20 @@ function refsIn(raw: unknown, want: (key: unknown) => void): void {
   }
 }
 
-/** Takes out of `kept` the chunks that name the one under `key`. */
-function dropNaming(kept: Map<string, unknown>, key: string): void {
+/** Takes out of `kept` the chunks that name one of `keys`. */
+function dropNaming(kept: Map<string, unknown>, keys: ReadonlySet<unknown>): void {
   for (const [parent, raw] of kept) {
     refsIn(raw, (named) => {
-      if (named === key) kept.delete(parent)
+      if (keys.has(named)) kept.delete(parent)
     })
   }
 }
 
 /**
- * How many calls for chunks are in course at a time, and how many chunks each asks for at most.
- * Few of each: every answer has to arrive within the time a call may take, on a slow link too.
+ * How many calls for chunks are in course at a time. Few: they share the link, and the answer of
+ * each, of `MAX_BLOB_BATCH_BYTES`, has to arrive within the time a call may take.
  */
 const DOWNLOADS_AT_ONCE = 2
-const CHUNKS_PER_DOWNLOAD = 64
 
 /**
  * Builds the value a head names from its chunks: no op is applied and no validator runs.
@@ -277,7 +282,7 @@ function fetchAll(
     const pump = () => {
       if (failed) return
       while (running < DOWNLOADS_AT_ONCE && next < queue.length) {
-        const keys = queue.slice(next, next + CHUNKS_PER_DOWNLOAD)
+        const keys = queue.slice(next, next + MAX_BLOB_BATCH)
         next += keys.length
         running++
         fetchChunks(keys).then((texts) => {
@@ -297,7 +302,7 @@ function fetchAll(
             })
             if (missing.length > 0) {
               // those that name it may be wrong: they are asked for again too
-              if (kept) for (const key of missing) dropNaming(kept, key)
+              if (kept) dropNaming(kept, new Set(missing))
               throw new ChunkMissingError(missing[0])
             }
             // what the answer left out is asked for again

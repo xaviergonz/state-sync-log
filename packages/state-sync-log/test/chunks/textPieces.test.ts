@@ -212,8 +212,8 @@ it("an edit of a long string writes again a piece or two, not the string", () =>
     }
     for (const edited of Object.values(edits)) {
       const { chunks, bytes } = written({ text: edited }, new Map(stored))
-      // a piece or a few, the group of pieces they are in, the string, and the root
-      expect(chunks.size).toBeLessThanOrEqual(6)
+      // a piece or a few, the groups of pieces they are in, the string, and the root
+      expect(chunks.size).toBeLessThanOrEqual(7)
       expect(bytes).toBeLessThan(40_000)
     }
   }

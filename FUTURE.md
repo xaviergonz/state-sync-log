@@ -105,8 +105,8 @@ proponer. Las rutas son de `packages/state-sync-log/`. Los límites aceptados de
   ediciones de 74 bytes escriben 123.729 bytes (309 por edición): la clave lleva la generación y
   el id de cliente, y una edición propia se escribe dos veces. Descartada por el dueño.
 - **Los arrays anchos de poca entropía pierden los límites definidos por contenido.** Un array
-  de booleanos o de enums pequeños cae a tramos fijos de 256, así que una inserción vuelve a
-  subir todo desde ese punto. Medido: en un array de 10.000 booleanos, enums de 4 valores o
+  de booleanos o de enums pequeños cae a tramos fijos de 32, así que una inserción vuelve a
+  subir todo desde ese punto. Medido con `json-murmur128-4`, cuyos tramos eran de 256: en un array de 10.000 booleanos, enums de 4 valores o
   dígitos, insertar al principio vuelve a subir el 100 %, y en medio el 50 %. Pero solo pasa con
   arrays sueltos de valores que se repiten y a los que se inserta o quita; un registro con id o
   con cualquier campo que varíe sube del 0,1 al 2 %, y esos arrays pesan poco (10.000 booleanos

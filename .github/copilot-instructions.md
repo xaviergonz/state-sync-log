@@ -8,7 +8,7 @@ This repository is a pnpm workspace + Turborepo monorepo (`packages/state-sync-l
 
 `state-sync-log` is a **server-ordered, validated state synchronization library**. A data-blind server (`StateSyncLogStore`) orders opaque transaction entries, holds one compare-and-swap head pointer, and stores content-addressed chunks. Clients (`StateSyncLogDoc`) replay the log deterministically through the same validation function (`failValidation` throws `StateSyncLogError("validation")`), with optimistic offline edits and local persistence (IndexedDB / SQLite).
 
-See [algorithm.md](algorithm.md) and [docs/README.md](docs/README.md) for full details.
+See [algorithm.md](../algorithm.md) and [docs/README.md](../docs/README.md) for full details.
 
 ## Key Invariants
 
@@ -28,8 +28,9 @@ See [algorithm.md](algorithm.md) and [docs/README.md](docs/README.md) for full d
 
 ## Standards
 
-- Let Biome handle formatting and linting automatically; always run lint before finishing.
+- Let Biome handle formatting and linting automatically; always run `pnpm -w check` before finishing.
 - Keep TypeScript types strict (`unknown` over `any`, `import type` for type-only imports).
 - Never edit generated files in `dist/`, `api-docs/`, or `coverage/`.
 - Add focused regression tests under the matching topic folder in `packages/state-sync-log/test/`.
-- Don't bump versions, add unnecessary dependencies, or run git commits / branch changes / stash mutations.
+- Don't bump versions or add unnecessary dependencies.
+- Don't run git commits, branch changes or stash mutations unless I ask.

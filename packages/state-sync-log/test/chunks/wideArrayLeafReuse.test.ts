@@ -28,11 +28,11 @@ function hashCopy(original: StateSyncLogJSONValue[], copy: StateSyncLogJSONValue
 
 const closesAlone = (value: StateSyncLogJSONValue) => closes(partOf(value))
 
-/** A number that closes the group it is in, and one that does not. */
+/** A number that closes the group it is in, and one that does not, nor do full groups of it. */
 let closing = 0
 while (!closesAlone(closing)) closing++
 let open = 0
-while (closesAlone(open)) open++
+while (closesAlone(open) || leavesOf(Array.from({ length: 96 }, () => open)).some(closes)) open++
 
 const numbers = (length: number, from = 0) => Array.from({ length }, (_, i) => from + i)
 
@@ -76,15 +76,16 @@ it("a block inserted and an element removed after it keep the leaves between the
     ...list.slice(90_001),
   ]
   const { made } = hashCopy(list, copy)
-  // the block, about 2000 / 64 leaves, and the ones at its ends and at the removal
-  expect(made).toBeLessThanOrEqual(45)
+  // the block, about 2000 / 8 leaves, and the ones at its ends and at the removal
+  expect(made).toBeLessThanOrEqual(270)
 })
 
 it("an array appended to that ended without closing its last group makes that group again", () => {
-  // 65 equal elements that do not close: one group, that ended with the array
+  // 65 equal elements that do not close: two groups of the largest size, and one that ended
+  // with the array
   const same = Array.from({ length: 65 }, () => open)
-  expect(leavesOf(same).map((leaf) => leaf.closed)).toEqual([false])
-  expect(hashCopy(same, [...same, open])).toEqual({ kept: 0, made: 1, total: 1 })
+  expect(leavesOf(same).map((leaf) => leaf.closed)).toEqual([true, true, false])
+  expect(hashCopy(same, [...same, open])).toEqual({ kept: 2, made: 1, total: 3 })
 
   // one whose last group closed by its hash: that group is kept
   const closed = [...numbers(80, 1000), closing]
@@ -95,10 +96,10 @@ it("an array appended to that ended without closing its last group makes that gr
   expect(appended.made).toBe(1)
 })
 
-it("an array that grows and shrinks past 64 and 256 elements hashes as a fresh copy", () => {
+it("an array that grows and shrinks past 64 elements and past full groups hashes as a fresh copy", () => {
   for (const lengths of [
     [64, 65, 64, 66, 65],
-    [255, 256, 257, 256, 255, 300, 255],
+    [95, 96, 97, 96, 95, 110, 95],
   ]) {
     let list = Array.from({ length: lengths[0] }, () => open)
     merkleRoot(list)
@@ -108,17 +109,17 @@ it("an array that grows and shrinks past 64 and 256 elements hashes as a fresh c
       list = copy
     }
   }
-  // 256 equal elements that do not close are a group that closed by its size: it is kept
-  const full = Array.from({ length: 256 }, () => open)
-  expect(leavesOf(full).map((leaf) => leaf.closed)).toEqual([true])
-  expect(hashCopy(full, [...full, open])).toEqual({ kept: 1, made: 1, total: 2 })
+  // 96 equal elements that do not close are three groups that closed by their size: all kept
+  const full = Array.from({ length: 96 }, () => open)
+  expect(leavesOf(full).map((leaf) => leaf.closed)).toEqual([true, true, true])
+  expect(hashCopy(full, [...full, open])).toEqual({ kept: 3, made: 1, total: 4 })
 })
 
 it("an array that gains and loses levels of groups hashes as a fresh copy", () => {
   // from one leaf of elements that do not close; with elements that close, one leaf each, so
   // that there are levels above them soon
   for (const [value, block, top] of [
-    [closing, 4000, 3],
+    [closing, 1000, 3],
     [open, 9000, 2],
   ] as const) {
     let list: StateSyncLogJSONValue[] = Array.from({ length: 65 }, () => open)

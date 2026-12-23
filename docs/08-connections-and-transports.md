@@ -445,7 +445,7 @@ interface StateSyncLogConnection {
   // replaces the head, if `expectedHeadVersion` is the one there is. With `ok: false` nothing
   // changed, and `head` is the current one
   commit(args: StateSyncLogCommitArgs): Promise<StateSyncLogCommitResult>
-  // all of them or none: 64 blobs and 256 KiB at most, unless it is a single blob. Safe to
+  // all of them or none: 256 blobs and 256 KiB at most, unless it is a single blob. Safe to
   // repeat: a blob that is there is kept. Refused, as a write, for another history
   putBlobs(args: StateSyncLogPutBlobsArgs): Promise<void>
   // renews how long the store keeps the blobs under `keys` that no head keeps, as a putBlobs of

@@ -125,13 +125,6 @@ async function main() {
     list.addTodo(input.value)
     input.value = ""
   }
-
-  // when the tab is hidden: commit now, so that whoever opens next has nothing to replay
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") {
-      list.doc.commit({ force: true }).catch(() => {})
-    }
-  })
 }
 
 main().catch((error) => {

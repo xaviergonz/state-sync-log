@@ -50,8 +50,9 @@ después: está [al final](#descartada-upgrades-de-una-sola-pasada), con el moti
 **El problema hoy**
 
 Un cliente sin copia local recibe el head y pide el estado por niveles del árbol de chunks: la
-raíz dice qué hijos hay, los hijos qué nietos. Cada `getBlobs` trae hasta 64 blobs y van dos
-llamadas a la vez. Medido por el tercer asesor con un store en el mismo proceso:
+raíz dice qué hijos hay, los hijos qué nietos. Cada `getBlobs` trae hasta 256 blobs y van dos
+llamadas a la vez. Medido por el tercer asesor con un store en el mismo proceso, cuando eran 64
+por llamada y los chunks, más grandes (`json-murmur128-4`):
 
 | Documento | Llamadas `getBlobs` | Esperas de ida y vuelta (de dos en dos) |
 | --- | --- | --- |
@@ -328,8 +329,9 @@ veces, no de 180.
 
 **Por qué no merece la pena**
 
-- **El caso es raro.** Solo hay sufijo sin commit si alguien editó en los últimos 30 segundos
-  (el commit por inactividad) o hay gente editando en ese momento. Para que un resultado
+- **El caso es raro.** Solo hay sufijo sin commit si alguien editó en los últimos 2 minutos
+  (el commit por inactividad), si el último se fue antes de ese commit o si hay gente editando
+  en ese momento. Para que un resultado
   cambie hace falta además que en ese sufijo haya un tx que el validador antiguo acepta y el
   nuevo rechaza.
 - **La consecuencia ya está aceptada y documentada**: una edición reciente cambia de resultado

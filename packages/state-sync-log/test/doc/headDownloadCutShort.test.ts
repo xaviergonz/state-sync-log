@@ -9,7 +9,10 @@ type State = { items: string[] }
 
 const items = Array.from({ length: 60_000 }, (_, i) => `item ${i} ${"x".repeat(40)}`)
 
-/** A connection that gives `pushes` as each call for chunks is answered. */
+/**
+ * A connection that gives `pushes` as each call for chunks is answered. `again` are the chunks
+ * asked for when they had come already: only what was still in course may be asked for twice.
+ */
 function cutConnection(
   storeDoc: Parameters<typeof flakyConnection>[0],
   pushes: readonly StateSyncLogPush[]
@@ -17,33 +20,36 @@ function cutConnection(
   const connection = flakyConnection(storeDoc)
   const { getBlobs } = connection
   const asked: string[] = []
+  const again: string[] = []
   connection.getBlobs = async (keys) => {
+    const came = new Set(asked)
+    again.push(...keys.filter((key) => came.has(key)))
     const answer = await getBlobs(keys)
     asked.push(...keys.slice(0, answer.length))
     // it stops at some point, for the download to end in any case
     if (asked.length < 20_000) for (const push of pushes) connection.push(push)
     return answer
   }
-  return { connection, asked }
+  return { connection, asked, again }
 }
 
-it("a load ends, and asks for few chunks twice, though its connection says behind during each call for chunks", async () => {
+it("a load ends, and asks again for no chunk that came, though its connection says behind during each call for chunks", async () => {
   const { store } = createTestStore()
   const storeDoc = await store.createDoc({ initialState: { items } })
   // the pushes of a slow link are dropped while the chunks go through it
-  const { connection, asked } = cutConnection(storeDoc, [{ kind: "behind" }])
+  const { connection, again } = cutConnection(storeDoc, [{ kind: "behind" }])
   const doc = await loadDoc<State>({ connection, autoCommit: false })
   expect(doc.getState().items).toHaveLength(items.length)
-  expect(asked.length).toBeLessThan(new Set(asked).size * 1.5)
+  expect(again).toEqual([])
   doc.dispose()
   store.dispose()
 })
 
-it("a document that has to jump to a large head gets to it though its connection is lost during each call for chunks", async () => {
+it("a document that has to jump to a large head gets to it, asking again for no chunk that came, though its connection is lost during each call for chunks", async () => {
   const { store } = createTestStore()
   const storeDoc = await store.createDoc<State>({ initialState: { items: [] } })
   // a connection that is lost and is back at once
-  const { connection, asked } = cutConnection(storeDoc, [
+  const { connection, asked, again } = cutConnection(storeDoc, [
     { kind: "disconnected" },
     { kind: "behind" },
   ])
@@ -63,7 +69,7 @@ it("a document that has to jump to a large head gets to it though its connection
   await expect.poll(() => doc.getStatus().connection).toBe("live")
   expect(doc.getState().items).toHaveLength(items.length)
   expect(asked.length).toBeGreaterThan(500)
-  expect(asked.length).toBeLessThan(new Set(asked).size * 1.5)
+  expect(again).toEqual([])
   doc.dispose()
   other.dispose()
   store.dispose()

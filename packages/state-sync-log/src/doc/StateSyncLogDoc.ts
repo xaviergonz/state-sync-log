@@ -75,6 +75,8 @@ const READ_LIMIT = 500
 const APPEND_LIMIT = 200
 /** One append carries the entries that fit in this, and one at least. */
 const APPEND_BYTES = 1024 * 1024
+/** What is kept of the pushes that come during a read: past it, the log is read again. */
+const MAX_PUSHED_BYTES = 4 * 1024 * 1024
 const FIRST_RETRY_MS = 500
 const MAX_RETRY_MS = 30_000
 /** How many times `commit()` tries before it gives up. */
@@ -82,6 +84,7 @@ const COMMIT_TRIES = 8
 
 type Timer = ReturnType<typeof setTimeout>
 type SyncOk = Extract<StateSyncLogSyncResult, { kind: "ok" }>
+type EntriesPush = Extract<StateSyncLogPush, { kind: "entries" }>
 
 /** Somebody waiting for the txs emitted up to `order` to be decided. */
 type DecidedWaiter = {
@@ -98,11 +101,6 @@ type DecidedWaiter = {
  */
 type Reading = {
   kind: "reading"
-  /**
-   * More was asked for while it ran: its answer is taken, and the log is asked for once more
-   * before the document is up to date.
-   */
-  again: boolean
   /** How many heads in a row could not be read: their chunks were gone, or refused. */
   headAttempts: number
   /** It is to start from the head: the log is asked for from there until one is downloaded. */
@@ -114,6 +112,13 @@ type Reading = {
   fetched: Map<string, unknown>
   /** The load, while this read is it (the first read is), until it is done. */
   load: Load | null
+  /**
+   * The entries pushed since the log was last asked for, and their bytes: what the answer does
+   * not bring of them is taken after it, so that a client others write to all the time gets to
+   * the tip. Null if more was asked for than they can give: the answer is taken, and the log is
+   * asked for once more before the document is up to date.
+   */
+  pushed: { runs: EntriesPush[]; bytes: number } | null
 }
 
 /**
@@ -127,11 +132,11 @@ type Load = {
 
 const newReading = (load: Load | null, fetched = new Map<string, unknown>()): Reading => ({
   kind: "reading",
-  again: false,
   headAttempts: 0,
   fromHead: false,
   fetched,
   load,
+  pushed: { runs: [], bytes: 0 },
 })
 
 type SyncPhase =
@@ -677,10 +682,11 @@ export class StateSyncLogDoc<State extends object> {
 
   /**
    * Resolves once a head covers everything emitted up to the call, whoever registers it. With
-   * `force` it commits at once, without waiting for the pending txs to be decided: the call to
-   * make when leaving, best effort. Rejects with "stopped", with "unauthorized" if this client
-   * may not commit (it is read-only, or the server does not let it), and with "unavailable" if
-   * the commit could not be registered (with `force`, also when offline; without, it waits).
+   * `force` it commits at once, without waiting for the pending txs to be decided: for an
+   * application that has to commit as the user leaves, best effort. Rejects with "stopped", with
+   * "unauthorized" if this client may not commit (it is read-only, or the server does not let
+   * it), and with "unavailable" if the commit could not be registered (with `force`, also when
+   * offline; without, it waits).
    */
   readonly commit = async (options: { force?: boolean } = {}): Promise<void> => {
     // offline, only the commit that must happen now fails: the other one waits, as whenSynced
@@ -1093,7 +1099,7 @@ export class StateSyncLogDoc<State extends object> {
     this.inputs.call(
       (): StateSyncLogSyncArgs | null => {
         if (this.running?.sync !== reading) return null
-        reading.again = false
+        reading.pushed = { runs: [], bytes: 0 }
         history = this.history
         clients = this.outbox.syncClients(MAX_SYNC_CLIENTS)
         const { canon } = this
@@ -1207,6 +1213,11 @@ export class StateSyncLogDoc<State extends object> {
       return
     }
     if (this.hasState && !reading.fromHead) {
+      if (info.headVersion === this.canon.headVersion) {
+        // taken since the log was asked for, from the answer of a commit of this client
+        this.takeEntries(reading, answer)
+        return
+      }
       const how = this.canon.adoptInPlace(info)
       if (how === "fetch") {
         this.fetchHead(reading, info, answer)
@@ -1235,7 +1246,7 @@ export class StateSyncLogDoc<State extends object> {
     const before = this.canon.cursor
     this.processEntries(answer.entries)
     if (this.running?.sync !== reading) return
-    const asked = reading.again
+    const asked = reading.pushed === null
     if (this.canon.cursor >= answer.lastIndex) {
       if (asked) this.askSync(reading)
       else this.atTip(reading)
@@ -1253,9 +1264,9 @@ export class StateSyncLogDoc<State extends object> {
       this.statusMayHaveChanged()
       if (this.running?.sync !== reading) return
     }
-    // a hidden tx may be in the log: what the store has of its author is asked before any
-    // pending tx is classified
-    if (this.outbox.hasUnasked()) {
+    // before any pending tx is classified: a hidden one may be in the log, so what the store has
+    // of its author is asked, and any may be in what was pushed, which is taken
+    if (this.outbox.hasUnasked() || !this.takePushed(reading)) {
       this.askSync(reading)
       return
     }
@@ -1265,10 +1276,56 @@ export class StateSyncLogDoc<State extends object> {
       () => {},
       () => {
         if (this.running?.sync !== reading) return
-        if (reading.again) this.askSync(reading)
-        else this.readDone(reading)
+        // and what was pushed since: the local storage may have been waited for
+        if (this.takePushed(reading)) this.readDone(reading)
+        else this.askSync(reading)
       }
     )
+  }
+
+  /**
+   * Takes what was pushed after the answer, all at once: each replay places the pending txs
+   * again. False if the log is to be asked for once more.
+   */
+  private takePushed(reading: Reading): boolean {
+    const { pushed } = reading
+    if (pushed === null) return false
+    const entries: StateSyncLogEntry[] = []
+    for (const run of pushed.runs) {
+      const next = this.entriesAfter(entries.at(-1)?.index ?? this.canon.cursor, run)
+      if (next === null) return false
+      for (const entry of next) entries.push(entry)
+    }
+    pushed.runs = []
+    pushed.bytes = 0
+    if (entries.length > 0) this.processEntries(entries)
+    // null by now if what was taken asked for more
+    return this.running?.sync === reading && reading.pushed === pushed
+  }
+
+  /**
+   * The entries of a push after `index`, if they go on from it. Null if only the log can tell:
+   * there is a gap, or another head.
+   */
+  private entriesAfter(
+    index: number,
+    { entries, headVersion }: EntriesPush
+  ): readonly StateSyncLogEntry[] | null {
+    const from = entries.findIndex((entry) => entry.index > index)
+    if (from < 0) return []
+    if (entries[from].index !== index + 1 || headVersion !== this.canon.headVersion) return null
+    return from === 0 ? entries : entries.slice(from)
+  }
+
+  /** Keeps a push for the end of the read. False if the log is to be asked for once more. */
+  private keepPushed(reading: Reading, push: EntriesPush): boolean {
+    const { pushed } = reading
+    // before the first answer nothing tells which document under the id it is of
+    if (pushed === null || this.history === null) return false
+    for (const { bytes } of push.entries) pushed.bytes += bytes.length
+    if (pushed.bytes > MAX_PUSHED_BYTES) return false
+    pushed.runs.push(push)
+    return true
   }
 
   /** Drops the pending work that is certain never to get in, and hands it to the application. */
@@ -1402,11 +1459,15 @@ export class StateSyncLogDoc<State extends object> {
 
   // --- who reads the log, and when -------------------------------------------------------------
 
-  /** The log is to be read: once more, if a read is in course, whose answers are still good. */
+  /**
+   * The log is to be read: once more, if a read is in course, whose answers are still good. After
+   * two failures in a row it waits for its timer: others may be writing all the time, and a store
+   * in trouble would be asked with no pause.
+   */
   private catchUp(): void {
     const sync = this.running?.sync
-    if (sync?.kind === "reading") sync.again = true
-    else this.read()
+    if (sync?.kind === "reading") sync.pushed = null
+    else if (sync?.kind !== "offline" || this.retryMs <= 2 * FIRST_RETRY_MS) this.read()
   }
 
   /**
@@ -1441,15 +1502,17 @@ export class StateSyncLogDoc<State extends object> {
 
   private readFailed(reading: Reading, error: unknown): void {
     if (this.running?.sync !== reading) return
-    const asked = reading.again
+    // what was pushed says there is more to read, and that the connection is there
+    const readAgain = reading.pushed === null || reading.pushed.runs.length > 0
     this.onConnectionError(error)
-    if (asked) this.catchUp()
+    if (readAgain) this.catchUp()
   }
 
   /** The read in course is at the tip, with nothing more asked for. */
   private readDone(reading: Reading): void {
     this.loadDone(reading)
-    this.retryMs = FIRST_RETRY_MS
+    // with something to send, its append is what says whether the store is well
+    if (this.outbox.pending.length === 0) this.retryMs = FIRST_RETRY_MS
     this.becomeLive()
     this.readOver()
   }
@@ -1502,15 +1565,18 @@ export class StateSyncLogDoc<State extends object> {
     }
     switch (push.kind) {
       case "entries": {
-        const next = push.entries.find((entry) => entry.index > this.canon.cursor)
-        const sameHead = push.headVersion === this.canon.headVersion
-        const live = this.connectionState === "live"
-        if (next && next.index === this.canon.cursor + 1 && live && sameHead) {
-          this.processEntries(push.entries)
-        } else if (next) {
+        const sync = this.running?.sync
+        const next = this.entriesAfter(this.canon.cursor, push)
+        if (next?.length === 0) {
+          this.noteHeadVersion(push.headVersion)
+        } else if (sync?.kind === "reading") {
+          // its head is looked at when it is taken: the answer may bring that head
+          if (!this.keepPushed(sync, push)) this.catchUp()
+        } else if (next !== null && sync?.kind === "live") {
+          this.processEntries(next)
+        } else {
           this.catchUp()
         }
-        this.noteHeadVersion(push.headVersion)
         break
       }
       case "head":
@@ -1802,6 +1868,7 @@ export class StateSyncLogDoc<State extends object> {
       return
     }
     const result = answer.value
+    this.retryMs = FIRST_RETRY_MS
     this.noteHeadVersion(result.headVersion)
     // what the store has of the author, as a read would say it
     this.outbox.noteReceipt(batch[0].tx.client, result.receipt)

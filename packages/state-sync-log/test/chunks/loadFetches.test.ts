@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { StateSyncLogConnection } from "../../src/contracts/connection"
+import { MAX_BLOB_BATCH, type StateSyncLogConnection } from "../../src/contracts/connection"
 import { StateSyncLogDoc, StateSyncLogStore } from "../../src/index"
 
 describe("the chunks a load asks for", () => {
@@ -58,7 +58,7 @@ describe("the chunks a load asks for", () => {
     expect(asked).toBeGreaterThan(200)
     expect(calls).toBeLessThan(asked / 8)
     // and yet neither a call nor the calls in course ask for more than a slow link can carry
-    expect(most).toBeLessThanOrEqual(64)
+    expect(most).toBeLessThanOrEqual(MAX_BLOB_BATCH)
     expect(atOnce).toBeLessThanOrEqual(2)
   })
 

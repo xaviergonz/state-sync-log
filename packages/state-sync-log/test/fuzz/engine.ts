@@ -241,7 +241,7 @@ type Slot = {
 
 /** The phases of a document, which are private to it. */
 type Phases = {
-  sync: { kind: string; again?: boolean }
+  sync: { kind: string; pushed?: object | null }
   appending: object | null
 }
 
@@ -1478,7 +1478,7 @@ export class Run {
       const { sync, appending: sending } = (doc as unknown as { life: Phases }).life
       const committing = (doc as unknown as { commits: { phase: { kind: string } } }).commits.phase
       const { phase } = (doc as unknown as { localCopy: { phase: { kind: string } } }).localCopy
-      const reading = sync.kind === "reading" ? ` ${sync.again ? "again" : "live"}` : ""
+      const reading = sync.kind === "reading" ? ` ${sync.pushed === null ? "again" : "live"}` : ""
       this.count(`sync ${sync.kind}${reading}`)
       this.count(`commit ${committing.kind}`)
       this.count(`disk ${phase.kind}`)

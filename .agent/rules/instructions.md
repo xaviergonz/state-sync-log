@@ -6,7 +6,7 @@ This repository is a pnpm workspace + Turborepo monorepo. The main deliverable i
 
 `state-sync-log` is a **server-ordered, validated state synchronization library**. A data-blind server orders opaque transaction bytes in a log, holds one compare-and-swap head pointer, and stores content-addressed state chunks. Every client replays the log deterministically through the same validation rules, accepting and rejecting the exact same transactions — including optimistic offline edits.
 
-For the complete design and accepted limits, read [algorithm.md](algorithm.md) and [docs/README.md](docs/README.md).
+For the complete design and accepted limits, read [algorithm.md](../../algorithm.md) and [docs/README.md](../../docs/README.md).
 
 ## Repository Structure
 
@@ -18,7 +18,7 @@ For the complete design and accepted limits, read [algorithm.md](algorithm.md) a
   - `src/sqlite.ts` — `node:sqlite` store storage and local persistence.
   - `src/undo.ts` — the undo and redo manager (`createUndoManager`, `withoutUndo`).
   - `src/ephemeral.ts` — what is shared but never saved, such as cursors (`ephemeralState`).
-- `packages/state-sync-log/test`: Vitest test suite organized by topic (`chunks/`, `commit/`, `createOps/`, `deletion/`, `discard/`, `doc/`, `ephemeral/`, `fuzz/`, `localPersistence/`, `ops/`, `protocol/`, `restore/`, `state/`, `store/`, `undo/`, `validation/`, `valueDomain/`, `versions/`, `websocket/`).
+- `packages/state-sync-log/test`: Vitest test suite organized by topic (`chunks/`, `commit/`, `createOps/`, `deletion/`, `discard/`, `doc/`, `ephemeral/`, `fuzz/`, `incarnation/`, `localPersistence/`, `ops/`, `protocol/`, `restore/`, `state/`, `store/`, `undo/`, `validation/`, `valueDomain/`, `versions/`, `websocket/`).
 - `packages/mobx-state-sync-log`: zero-copy MobX observable mirror (`createStateSyncLogObservable`).
 - `packages/mobx-keystone-state-sync-log`: two-way `mobx-keystone` model tree binding (`stateSyncLogMobxKeystoneLoader`).
 - `packages/react-state-sync-log`: React hooks (`useStateSyncLogDoc`, `useStateSyncLogState`, `useStateSyncLogStatus`), tested against React 19 and 18 (`react18/` only holds React 18).
@@ -59,14 +59,14 @@ Use `pnpm` from the repository root:
 
 ## Standards
 
-- **Linting**: Let Biome handle formatting and lint checks automatically. Always run `pnpm -w lint` before finishing a task.
+- **Linting**: Let Biome handle formatting and lint checks automatically. Always run `pnpm -w check` before finishing a task.
 - **Minimal, surgical changes**: Keep changes clean and focused; avoid speculative abstractions.
 - **TypeScript**: Keep types precise; prefer `unknown` over `any` and use `import type` for type-only imports.
-- **Public API stability**: Treat exports from `src/index.ts`, `src/protocol.ts`, `src/websocket.ts`, `src/indexeddb.ts`, and `src/sqlite.ts` as public surface.
+- **Public API stability**: Treat exports from the 7 entry points listed under Repository Structure as public surface.
 - **Build artifacts**: Never edit generated files in `dist/`, `api-docs/`, `coverage/`. Always change source and regenerate.
 - Don't bump package versions or publish to npm unless explicitly requested.
 - Don't import from `dist/` or generated type output; always work against `src/`.
 - For bug fixes, add a focused regression test in the appropriate topic directory under `packages/state-sync-log/test/`.
 - Update root `README.md` / `docs/` / `CHANGELOG.md` when user-facing behavior changes.
 - Don't add new dependencies unless necessary; prefer existing utilities already in the repo.
-- Never ever do git commits, change of branch or mess up with the stashed changes.
+- Don't make git commits, change branches or touch the stashed changes unless I ask.

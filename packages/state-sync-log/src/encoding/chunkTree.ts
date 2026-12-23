@@ -7,7 +7,7 @@ import { fmix, hash128 } from "../utils/hash"
  * The canonical encoding, the hash and the chunking rules below. Every head of a document
  * carries it (algorithm.md, Definition).
  */
-export const CODEC_ID = "json-murmur128-4"
+export const CODEC_ID = "json-murmur128-5"
 
 /** A subtree or a string whose chunk text is longer than this is stored as its own chunk. */
 const INLINE_MAX = 4096
@@ -20,10 +20,17 @@ const PIECE_INLINE_MAX = 256
 const ARRAY_WIDE = 64
 const OBJECT_WIDE = 64
 /** An element closes its group when its hash is a multiple of this: groups average this size. */
-const GROUP_MODULUS = 64
-const GROUP_MAX = 256
-const BUCKETS = 16
-const MAX_BUCKET_DEPTH = 32
+const GROUP_MODULUS = 8
+const GROUP_MAX = 32
+/**
+ * A bucket of a wide object with more keys than this is split again. Few ways and not many: a
+ * split in 16 leaves most buckets almost empty at some sizes, and each costs memory.
+ */
+const BUCKET_MAX = 16
+/** The bits of the hash of a key that each level takes: a divisor of the 4 of a hex digit. */
+const BUCKET_BITS = 2
+const BUCKETS = 1 << BUCKET_BITS
+const MAX_BUCKET_DEPTH = 128 / BUCKET_BITS
 const REF_SIZE = 38
 /** The most keys that may differ from the origin, as a part of all of them, to start from it. */
 const ORIGIN_CHANGED_PART = 8
@@ -49,7 +56,7 @@ export const TAG_REF = 1
 export const TAG_GROUP = 2
 /** A run of groups: a wide array, or one level of a very wide one. */
 export const TAG_GROUPS = 3
-/** The 16 buckets of a wide object, or of a bucket that was still wide. */
+/** The buckets of a wide object, or of a bucket with too many keys. */
 export const TAG_BUCKETS = 4
 /** A long string: its pieces, or groups of them, to be joined in order. */
 export const TAG_TEXT = 5
@@ -303,9 +310,10 @@ function groupLevel(parts: readonly Part[], leafTag: string, branchTag: string):
 
 /**
  * How many leaves of the origin are looked at before and after the one at the same place, and
- * the one as far from it as the array grew.
+ * the one as far from it as the array grew: about 256 elements each way. A look at a wrong one
+ * mostly ends at its first element.
  */
-const NEAR_LEAVES = 4
+const NEAR_LEAVES = 32
 
 /**
  * The leaf groups of a wide array, from the ones of the wide array it is a copy of: a leaf of
@@ -316,9 +324,9 @@ const NEAR_LEAVES = 4
  * The groups are made from the start, as from nothing: a group depends only on the elements
  * from where it starts to the one that closes it, so a leaf of the origin with the same elements
  * is the group made there if it closed by itself, or if it ends where the array does. Where to
- * look for one is a hint: the leaf at the same place, the one as far from it as the array grew,
- * and the few near either, as the elements between two edits may have moved by neither. One that
- * is wrong costs time, never a different group.
+ * look for one is a hint: the leaf after the last one taken, the one at the same place, the one
+ * as far from it as the array grew, and the few near either, as the elements between two edits
+ * may have moved by neither. One that is wrong costs time, never a different group.
  */
 function groupsFromOrigin(array: readonly StateSyncLogJSONValue[]): Group[] | null {
   const origin = copyOriginOf(array)
@@ -350,10 +358,12 @@ function groupsFromOrigin(array: readonly StateSyncLogJSONValue[]): Group[] | nu
   // the first leaf of the origin that starts at `at` or after it, and at `at - grown` or after
   let same = 0
   let moved = 0
+  /** The leaf after the last one taken. */
+  let following = 0
   for (let at = 0; at < length; ) {
     while (same < old.length && starts[same] < at) same++
     while (moved < old.length && starts[moved] < at - grown) moved++
-    let found = fits(same, at) ? same : moved !== same && fits(moved, at) ? moved : -1
+    let found = [following, same, moved].find((i) => fits(i, at)) ?? -1
     for (let d = 1; found < 0 && d <= NEAR_LEAVES; d++) {
       if (fits(same - d, at)) found = same - d
       else if (fits(same + d, at)) found = same + d
@@ -363,6 +373,7 @@ function groupsFromOrigin(array: readonly StateSyncLogJSONValue[]): Group[] | nu
     if (found >= 0) {
       leaves.push(old[found])
       at += old[found].count
+      following = found + 1
       continue
     }
     // a group made again, as from nothing
@@ -417,11 +428,10 @@ const hexDigit = (code: number) => (code <= 57 ? code - 48 : code - 87)
 
 /**
  * Whether an element, or a group, with this part ends the group it is in: when the number the
- * first six hex digits of its hash write is a multiple of GROUP_MODULUS. That divides 256, so
- * the last two of the six tell, read with no substring made.
+ * first six hex digits of its hash write is a multiple of GROUP_MODULUS. That divides 16, so
+ * the last of the six tells.
  */
-export const closes = (part: Part) =>
-  (hexDigit(part.hash.charCodeAt(4)) * 16 + hexDigit(part.hash.charCodeAt(5))) % GROUP_MODULUS === 0
+export const closes = (part: Part) => hexDigit(part.hash.charCodeAt(5)) % GROUP_MODULUS === 0
 
 /** Whether the run that `part` makes `size` long ends with it: it closes, or it is the largest. */
 const endsGroup = (part: Part, size: number) => closes(part) || size === GROUP_MAX
@@ -497,12 +507,28 @@ function bucketsFromOrigin(object: StateSyncLogJSONRecord, keys: string[]): Buck
   )
 }
 
+type HashedKey = { key: string; hash: string }
+
+/** The bucket of a key at this depth: the next bits of its hash, the high ones of a digit first. */
+function bucketAt(keyHash: string, depth: number): number {
+  const bit = depth * BUCKET_BITS
+  const digit = hexDigit(keyHash.charCodeAt(bit >> 2))
+  return (digit >> (4 - BUCKET_BITS - (bit & 3))) & (BUCKETS - 1)
+}
+
+/** The keys that go in each bucket at this depth. */
+function splitKeys(keys: readonly HashedKey[], depth: number): HashedKey[][] {
+  const lists: HashedKey[][] = Array.from({ length: BUCKETS }, () => [])
+  for (const entry of keys) lists[bucketAt(entry.hash, depth)].push(entry)
+  return lists
+}
+
 /** `before` with `changed` taken into account: the keys of it that differ in `object`. */
 function bucketFrom(
   before: Bucket,
   origin: StateSyncLogJSONRecord,
   object: StateSyncLogJSONRecord,
-  changed: { key: string; hash: string }[],
+  changed: HashedKey[],
   depth: number
 ): Bucket {
   // the same in both: it is the one of both
@@ -511,7 +537,7 @@ function bucketFrom(
   for (const { key } of changed) {
     count += Number(Object.hasOwn(object, key)) - Number(Object.hasOwn(origin, key))
   }
-  const split = count > OBJECT_WIDE && depth < MAX_BUCKET_DEPTH
+  const split = count > BUCKET_MAX && depth < MAX_BUCKET_DEPTH
   if (before.kind === "leaf" || !split) {
     // a bucket of keys, before or now: made from its keys
     const keys = new Set(bucketKeys(before, []))
@@ -526,8 +552,7 @@ function bucketFrom(
       depth
     )
   }
-  const lists: { key: string; hash: string }[][] = Array.from({ length: BUCKETS }, () => [])
-  for (const entry of changed) lists[Number.parseInt(entry.hash[depth], 16)].push(entry)
+  const lists = splitKeys(changed, depth)
   const children = before.children.map((child, i) =>
     bucketFrom(child, origin, object, lists[i], depth + 1)
   )
@@ -570,15 +595,9 @@ function leafBucketOf(object: StateSyncLogJSONRecord, keys: string[]): Bucket {
   }
 }
 
-function branchBucketOf(
-  object: StateSyncLogJSONRecord,
-  keys: { key: string; hash: string }[],
-  depth: number
-): Bucket {
-  const lists: { key: string; hash: string }[][] = Array.from({ length: BUCKETS }, () => [])
-  for (const entry of keys) lists[Number.parseInt(entry.hash[depth], 16)].push(entry)
-  const children = lists.map((list) =>
-    list.length > OBJECT_WIDE && depth + 1 < MAX_BUCKET_DEPTH
+function branchBucketOf(object: StateSyncLogJSONRecord, keys: HashedKey[], depth: number): Bucket {
+  const children = splitKeys(keys, depth).map((list) =>
+    list.length > BUCKET_MAX && depth + 1 < MAX_BUCKET_DEPTH
       ? branchBucketOf(object, list, depth + 1)
       : leafBucketOf(
           object,

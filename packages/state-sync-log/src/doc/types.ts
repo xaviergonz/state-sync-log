@@ -89,7 +89,7 @@ export type StateSyncLogAutoCommit = {
   maxEntries?: number
   /** Or this many bytes. 512 KB. */
   maxBytes?: number
-  /** Or when no entry has arrived for this long. 30 seconds. */
+  /** Or when no entry has arrived for this long. 120 seconds. */
   idleMs?: number
   /**
    * How long a client that did not write the last covered entry waits before committing, so

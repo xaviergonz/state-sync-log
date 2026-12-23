@@ -53,7 +53,7 @@ export type StateSyncLogHeadInfo = StateSyncLogHead & {
 export const MAX_SYNC_CLIENTS = 1000
 
 /** The blobs of one `putBlobs`, and of one answer of `getBlobs`, at most. */
-export const MAX_BLOB_BATCH = 64
+export const MAX_BLOB_BATCH = 256
 
 /**
  * And the bytes they add up to. A single blob that is larger goes alone: it is never refused for

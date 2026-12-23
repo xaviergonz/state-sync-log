@@ -27,7 +27,7 @@ import {
 } from "./storeValidation"
 
 /** How many blobs are read from storage in parallel per batch. */
-const BLOB_READS_AT_ONCE = 8
+const BLOB_READS_AT_ONCE = 32
 
 /**
  * The blobs under the first of `keys`, in their order: stops at `MAX_BLOB_BATCH` of them or

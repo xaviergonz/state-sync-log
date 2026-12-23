@@ -330,7 +330,7 @@ const doc = await StateSyncLogDoc.load<Board>({
   autoCommit: {
     maxEntries: 500, // commit when this many entries are uncommitted
     maxBytes: 512 * 1024, // or this many bytes
-    idleMs: 30_000, // or after this long with no new entries
+    idleMs: 120_000, // or after this long with no new entries
   },
 })
 ```
@@ -389,15 +389,7 @@ doc.getStatus().uncommittedEntries // 0
 ```
 
 `force: true` commits now, without waiting for a turn: it commits what is already decided,
-and edits still pending are not waited for. It is the call to make when the user leaves:
-
-```ts
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") {
-    void doc.commit({ force: true })
-  }
-})
-```
+and edits still pending are not waited for.
 
 | It rejects with `error.code` | When |
 | --- | --- |
@@ -406,6 +398,27 @@ document.addEventListener("visibilitychange", () => {
 | `"stopped"` | The document is stopped or disposed |
 
 Without `force`, a commit asked while offline waits for the connection, like `whenSynced`.
+
+#### Committing when the user leaves
+
+Most applications do not need it: the edits are in the log of the server already, and whoever
+opens the document next applies them. A commit each time a tab is hidden uploads chunks that the
+next commit may replace. It is worth it in two cases:
+
+- Something on the server reads the document with
+  [`readCommittedState`](./07-server.md#reading-a-document-on-the-server), which sees only what
+  is committed.
+- `validate` is slow, so the edits after the last commit take long to apply when the document
+  is opened. A shorter `idleMs` helps too.
+
+```ts
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    // it rejects while offline: the edits stay where they are, and a later commit takes them
+    doc.commit({ force: true }).catch(() => {})
+  }
+})
+```
 
 ### What a commit is and is not
 

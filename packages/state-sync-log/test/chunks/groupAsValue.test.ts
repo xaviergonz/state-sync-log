@@ -2,24 +2,9 @@ import { describe, expect, it } from "vitest"
 import type { StateSyncLogJSONValue } from "../../src/contracts/json"
 import { assembleChunks } from "../../src/encoding/chunkAssembly"
 import { collectChunkKeys, encodeMissingChunks, indexLocalChunks } from "../../src/encoding/chunks"
-import { merkleRoot } from "../../src/encoding/chunkTree"
+import { infoOf, merkleRoot } from "../../src/encoding/chunkTree"
 import { StateSyncLogDoc } from "../../src/index"
-import { hash128 } from "../../src/utils/hash"
 import { createTestStore, fetchEach, flakyConnection, settle } from "../utils"
-
-// the grouping rule of chunkTree.ts (splitRuns), to find where the groups of an array fall
-const closes = (hash: string) => Number.parseInt(hash.slice(0, 6), 16) % 64 === 0
-function runs(hashes: string[]): [number, number][] {
-  const result: [number, number][] = []
-  let start = 0
-  for (let i = 0; i < hashes.length; i++) {
-    if (closes(hashes[i]) || i + 1 - start === 256 || i === hashes.length - 1) {
-      result.push([start, i + 1])
-      start = i + 1
-    }
-  }
-  return result
-}
 
 /**
  * A long array, and the elements of one of its second level groups (a run of leaf groups) as
@@ -31,15 +16,16 @@ function arrayAndOneOfItsGroups(): {
   part: StateSyncLogJSONValue[]
 } {
   const long: StateSyncLogJSONValue[] = Array.from({ length: 40_000 }, (_, i) => `item-${i}`)
-  const elementHashes = long.map((item) => merkleRoot(item))
-  const leaves = runs(elementHashes)
-  const leafHashes = leaves.map(([start, end]) =>
-    hash128(`g${elementHashes.slice(start, end).join("")}`)
-  )
-  for (const [first, last] of runs(leafHashes)) {
-    const part = long.slice(leaves[first][0], leaves[last - 1][1])
+  const { wide } = infoOf(long)
+  if (wide?.kind !== "group" || wide.group.kind !== "branch") throw new Error("not a wide array")
+  let start = 0
+  for (const group of wide.group.children) {
+    const part = long.slice(start, start + group.count)
+    start += group.count
     // wide, and its leaf groups fit in one level: its top node is that run of leaf groups
-    if (part.length > 64 && last - first > 8 && last - first <= 64) return { long, part }
+    if (group.kind === "branch" && group.count > 64 && group.children.length > 8) {
+      return { long, part }
+    }
   }
   throw new Error("no such group in this array")
 }

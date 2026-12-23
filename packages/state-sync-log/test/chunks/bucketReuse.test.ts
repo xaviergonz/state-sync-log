@@ -93,7 +93,8 @@ it("a copy with one key changed holds the buckets of the other keys as they were
       shared++
     }
   }
-  expect(shared).toBe(after.size - 1)
+  // the bucket with the key, and the one that names it
+  expect(after.size - shared).toBe(2)
   expect(merkleRoot(state)).toBe(merkleRoot(fresh(state)))
   expect(readBack(state)).toEqual(state)
 })

@@ -619,8 +619,8 @@ rules depend only on content, never on edit history: equal states always split i
 
 | Node | Split rule |
 | --- | --- |
-| Wide object | Children are bucketed by a prefix of `H(key)`. A bucket that is still wide is split again on the next prefix. |
-| Wide array | Boundaries are content-defined: an element closes its group when its hash meets a fixed condition (average group around 64 elements, with a hard maximum). The list of group hashes is itself an array and is split the same way if wide. |
+| Wide object | Children are bucketed by a prefix of `H(key)`. A bucket with too many keys is split again on the next prefix. |
+| Wide array | Boundaries are content-defined: an element closes its group when its hash meets a fixed condition (average group around 8 elements, with a hard maximum). The list of group hashes is itself an array and is split the same way if wide. |
 | Long string | Cut into pieces with content-defined boundaries (below). Each piece is a chunk; the string is the list of their hashes, split into groups as a wide array's when there are more than 64. |
 
 > **Why content-defined boundaries for arrays.** With fixed ranges an insertion shifts every later
@@ -668,7 +668,7 @@ the size of one transaction (it can be written whole only up to the max entry si
 past it through `text` operations) and the memory of the clients: no chunk passes the blob
 limit, since a piece is at most 16385 units.
 
-Thresholds and the boundary conditions are pinned by `codecId`. Those of `json-murmur128-4`,
+Thresholds and the boundary conditions are pinned by `codecId`. Those of `json-murmur128-5`,
 the codec this library writes:
 
 - `H` is the MurmurHash3 x86_128 mixing with seed 0, run over the UTF-16 code units of the
@@ -678,10 +678,11 @@ the codec this library writes:
 - A chunk is JSON text. A subtree or a string whose text is longer than 4096 units is a chunk of
   its own; inside a wide node, a group or bucket longer than 256 units.
 - Arrays and objects with more than 64 children are wide. An element closes its array group
-  when the first 6 hex characters of its hash, read as a number, are a multiple of 64, or when
-  the group has 256 elements. A wide object puts each key in one of 16 buckets by the hex
-  character of `H(key)` at the depth of the bucket, and splits a bucket of more than 64 keys
-  again by the next character, down to 32 levels.
+  when the first 6 hex characters of its hash, read as a number, are a multiple of 8, or when
+  the group has 32 elements. A wide object puts each key in one of 4 buckets by the first two
+  bits of `H(key)`, and splits a bucket of more than 16 keys again by the next two bits, down to
+  64 levels. The bits of a hex character are read from the highest. A split has its 4 buckets in
+  order, the empty ones too.
 - The hash tags are `"a"` and `"o"` for arrays and objects, `"g"` and `"G"` for the leaf and
   branch groups of a wide array, `"b"` and `"B"` for the leaf and branch buckets of a wide
   object, `"s"` for a long string and `"p"` and `"P"` for its groups. In chunk text, an array
@@ -946,8 +947,11 @@ Any caught-up client may commit. Triggers (local policy):
 
 Every threshold is a default and configurable per client ([section 10](#10-defaults)). The
 library is platform-agnostic (browser, Node, native) and detects no lifecycle event itself: the
-application SHOULD make the Leaving call from whatever its platform offers, such as the page
-becoming hidden, the app going to the background, or a process shutdown signal.
+application MAY make the Leaving call from whatever its platform offers, such as the page
+becoming hidden, the app going to the background, or a process shutdown signal. It is worth it
+when something reads the document [without a validator](#reading-a-document-without-a-validator),
+or when the validator is slow and a long suffix would make the next open slow. Otherwise it
+uploads chunks the next commit may replace, for a suffix the next client replays in no time.
 
 The byte size of the suffix counts the entries after the head's `through` and nothing else: after
 a commit on the stride, only the entries past that multiple remain counted. A client that adopts
@@ -1247,11 +1251,10 @@ and `lastIndex`, so the reader can report how many entries its answer does not i
 | --- | --- |
 | Idle, just after `commit()`, or after the last client left and its Leaving commit finished | The exact current state; zero entries behind. |
 | Being edited | The last commit, some entries behind. |
-| Last client was cut off (crash, lost network) before committing | The last commit, until a client opens the document again. The entries are safe in the log; only this reader cannot apply them. |
+| The last client left before committing (closed, crash, lost network) | The last commit, until a client opens the document again and commits. The entries are safe in the log; only this reader cannot apply them. |
 
-So a reader always has the document as of the last save, pause, or Leaving commit, whichever came
-last. Like a bootstrap, a reader that loses a chunk to a commit made meanwhile reads the head
-again and goes on against the new one.
+So a reader always has the document as of the last commit. Like a bootstrap, a reader that loses a
+chunk to a commit made meanwhile reads the head again and goes on against the new one.
 
 ### Reading the current state without being a client
 
@@ -1724,6 +1727,23 @@ what comes for the first is dropped. Nothing else starts a read, arms that wait 
 client live. A client that is offline therefore always has a wait running, and one that is
 reading always ends in one of the three, or is replaced.
 
+**What is pushed during a read is taken after its answer.** If the entries that others write
+while a client reads made it ask once more, a client with others writing all the time would
+never be up to date: it would not send, and a load would not end. So a read keeps the entries
+pushed since its last `sync` was made (up to 4 MiB) and, when the answer has reached its tip,
+applies the ones it does not have, in order and in one replay: before any pending transaction is
+discarded, since its entry may be among them, and once more if the client had to wait for its
+local storage before it is live. Entries alone make it ask once more only if they do not continue
+the log where it is (a gap, or another head), if they were more than it keeps, or if they came
+before the first answer of a load, when nothing says yet which document under the id they are of.
+What it kept is dropped each time it asks: the new answer has it. A read after the load that
+fails and had kept some is made again at once, without the wait, and so is one when something is
+pushed during the wait, but only after the first failure. From the second in a row on the wait is
+kept: others may be writing all the time, and a store in trouble would be asked with no pause.
+The failures in a row end, and the wait is short again, when a read ends `live` with nothing
+pending, or when an append is answered: with something to send, a read that goes well does not
+say that the next append will.
+
 **A late answer.** Every answer comes to a handler, which first looks at whether whoever asked
 is still there. What becomes of it is said per kind of answer:
 
@@ -1820,15 +1840,17 @@ client of a document; the rest can differ per client or per deployment.
 | `W` (offline window, `offlineWindowMs`) | 90 days | Store | Longer keeps offline work alive longer; costs one writer row per session that wrote within it. `Infinity`: no unsent work expires, and the rows of every session that ever wrote are kept forever. |
 | Chunk inline limit | 4096 UTF-16 units of chunk text | Pinned (`codecId`) | A subtree or a string whose encoding is larger becomes its own chunk. Smaller re-uploads less per edit; more blobs to fetch on a cold load. |
 | Piece inline limit | 256 UTF-16 units | Pinned (`codecId`) | The same limit for one group of a wide array or one bucket of a wide object, which exist to be edited in pieces. A wide node is always its own chunk. |
-| Array group size | ~64 average, 256 max | Pinned (`codecId`) | Same trade-off, for wide arrays. |
+| Array group size | ~8 average, 32 max | Pinned (`codecId`) | Same trade-off, for wide arrays. |
+| Object bucket size | 16 keys max, split in 4 | Pinned (`codecId`) | Same trade-off, for wide objects. Splitting in more leaves many buckets almost empty at some sizes, and a client holds the hash of each in memory. |
 | String piece size | 2048 min, ~4096 average, 16384 max (UTF-16 units) | Pinned (`codecId`) | For a string whose encoding is over the chunk inline limit. Smaller uploads less per edit of a long text; more chunks, and a longer list of them in the string's chunk, per KB of text. The minimum also bounds how far a cut can move. |
 | Verify stride | 64 entries | Convention | Count and byte commits land on multiples of it so racing clients produce identical heads. |
-| Commit triggers | Count: 500 entries. Bytes: 512 KB. Idle: 30 seconds without a new entry | Client policy, configurable | Frequent commits shorten replay on open; rare ones upload less often. A shorter idle time empties the log sooner after editing stops; a longer one avoids a commit in every pause. |
+| Commit triggers | Count: 500 entries. Bytes: 512 KB. Idle: 120 seconds without a new entry | Client policy, configurable | Frequent commits shorten replay on open; rare ones upload less often. A shorter idle time empties the log sooner after editing stops, for readers without a validator; a longer one avoids a commit in every pause. |
 | Max entry size | 1 MB | Store limit | Bounds what one append pushes to every subscriber. |
 | Commit turn delay | 5 to 30 seconds, random | Client policy | How long clients other than the author of the entry at `through` wait before proposing. Shorter commits sooner when that author has left; longer avoids more duplicate uploads. |
 | Push queue cap | 1 MB per connection | Channel config | Bounds store memory per slow client; lower sends slow clients to `sync` sooner. |
 | Entries per `append`, and per answer to a `sync` | 1000; an answer also stops at 4 MB | Store limit, fixed | Bounds the work of one call. No client of the library comes near. |
-| Blobs per `putBlobs`, and per answer to a `getBlobs` | 64, and 256 KiB. A `putBlobs` over either is refused, except that a single larger blob goes alone; an answer to a `getBlobs` stops after the blob that reaches 256 KiB, and the client asks for the rest | Store limit, fixed | A client that loads asks for every chunk of the head, 64 in a call and two calls at a time. Each call is small enough to arrive within the time a call may take on a slow link. |
+| Blobs per `putBlobs`, and per answer to a `getBlobs` | 256, and 256 KiB. A `putBlobs` over either is refused, except that a single larger blob goes alone; an answer to a `getBlobs` stops after the blob that reaches 256 KiB, and the client asks for the rest | Store limit, fixed | A client that loads asks for every chunk of the head, 256 in a call and two calls at a time. Each call is small enough to arrive within the time a call may take on a slow link. |
+| Entries kept during a read | 4 MiB | Client limit, fixed | Bounds the memory of a client that reads while others write; over it, the log is read once more. |
 | Sessions asked about in one `sync`, keys in one `touchBlobs` | 1000, 1000 | Store limit, fixed | Bounds the work of one call; a client with more asks again. |
 | Max blob size | 8 MiB, or 2 × the max entry size if larger | Store limit, fixed | Bounds what one upload makes the store hold. |
 | Max key length | 4096 characters | Value domain | A key is written whole in the chunk of its object (64 keys at most) and in the path of every operation under it. With it no chunk passes 3 MiB for its keys and structure. A string value has no such limit: a long one is stored in pieces of at most 16385 units (section 2, Long strings), so it can always be committed. What bounds a string is the max entry size for one written whole in one transaction (`text` operations grow it past that), and the memory of the clients. |
@@ -1864,8 +1886,8 @@ is an accepted limit, not a defect to report or to fix.
   the tab that made them decides them as unknown, though the log does not have them. The
   discard hook was told, in the tab that handed them over.
 - **Server-side state after an abrupt cut.** If the last client is cut off before committing, a
-  reader without a validator serves the last commit until a client opens the document again.
-  A reader with the application's code gets the tail through a snapshot
+  reader without a validator serves the last commit until a client opens the document again and
+  commits. A reader with the application's code gets the tail through a snapshot
   ([section 5](#reading-the-current-state-without-being-a-client)); the store never applies it.
 - **Cost of a suffix in an old shape.** In the client that upgrades a document over a
   migration, each transaction of the old shape costs one run of the migration over the whole
@@ -1899,6 +1921,9 @@ is an accepted limit, not a defect to report or to fix.
 - **Several store instances for one document.** Pushes do not cross processes: the deployment
   forwards them, or routes the sessions of a document to one instance
   ([section 1](#1-the-store)).
+- **More than 4 MiB written by others during every read.** Until they write less, the client
+  reads again and again, is not up to date and sends nothing
+  ([section 8](#8-what-a-client-is-doing-at-any-moment)).
 - **A push lost on a link that stays up** is found at the next beat of the heartbeat, and not
   before ([section 1](#1-the-store)). With the heartbeat off (`heartbeatMs: 0`), or on a
   connection that is not the bundled protocol and counts nothing, a reader stays on what it

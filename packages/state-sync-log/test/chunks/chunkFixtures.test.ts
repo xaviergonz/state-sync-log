@@ -21,8 +21,8 @@ function text(length: number, seed: number): string {
 
 const states: Record<string, () => StateSyncLogJSONValue> = {
   "a wide array of one level": () => Array.from({ length: 300 }, (_, i) => i * 7),
-  "a wide array of two levels": () => ({ list: Array.from({ length: 20_000 }, (_, i) => i) }),
-  "a wide array of three levels": () => Array.from({ length: 300_000 }, (_, i) => `e${i}`),
+  "a wide array of two levels": () => ({ list: Array.from({ length: 3000 }, (_, i) => i) }),
+  "a wide array of three levels": () => Array.from({ length: 20_000 }, (_, i) => `e${i}`),
   "repeated values in groups of the largest size": () => ({
     zeros: Array.from({ length: 1000 }, () => 0),
     pairs: Array.from({ length: 20_000 }, (_, i) => i % 2 === 0),
@@ -79,54 +79,54 @@ describe("chunks of fixed states", () => {
     expect(found).toMatchInlineSnapshot(`
       {
         "65 and 257 elements": [
-          "68aa5df417dba84ac8fa8bf2a732c959",
-          4,
-          "e56cfd707a6d672bf734490f703f179b",
+          "b23e02229f09b5f2cdcd014713c9d0ce",
+          3,
+          "4341b96d1f0fc1a68264aefcfdfddde2",
         ],
         "a wide array of one level": [
-          "707a8873f9c4aada87abcb2640bc5053",
-          4,
-          "ed4fdeab4d49d674dd2fe5ceda62103d",
+          "71de47e64eb1bf1dca8cf5c9fda02db2",
+          1,
+          "8c240865e1b2fda114f529bb052b7ea4",
         ],
         "a wide array of three levels": [
-          "aea69fc507788697a0cb96f2fc229513",
-          3259,
-          "d32dcb53e03c68533208a8718fa8a8d7",
+          "7e6dbcf06c3f0885977e9aa4c931599b",
+          268,
+          "1aedb1f00758929b508930ff9184c3a5",
         ],
         "a wide array of two levels": [
-          "0ec0f6b0ce236a6459fc81d6ef19ea49",
-          165,
-          "b2766c9630a8c29ab41447b057f1abc1",
+          "fb324e69a3f38622b9afe9792f973468",
+          24,
+          "c2a5af3dc2b797242ac3305244f5a436",
         ],
         "cards in a wide array": [
-          "1d79e9eb435a31fdb747932644f78937",
-          23,
-          "354294af50ddb5d61bcc8dbbb94d4ec7",
+          "cbe8c106fc466b9381cbca99be3dc1ae",
+          253,
+          "518f4500fc8f6f96f2405c9cefdc6685",
         ],
         "long strings": [
-          "c98861019dcf5941fc351a69a3e4f027",
-          289,
-          "2833bd4b95c2458ac0f7427a565737a6",
+          "1eab7585aea6e1bd74618de2ca9bbcbe",
+          302,
+          "394d99dfa7293771c71b4199c11196ff",
         ],
         "long strings in a wide array": [
-          "83851ee10be1aadbbe9679a0de06395a",
-          50,
-          "717b135c4084d11f1671094754e8aa27",
+          "0333ff6cccb10d9f56893459f63388dc",
+          48,
+          "3b692383ef88606bd6886220ccec0de9",
         ],
         "repeated values in groups of the largest size": [
-          "7fe1b4d75ed6b5a5c2e7290956194cae",
-          7,
-          "a65b6fc5f470322190e00e1600516038",
+          "4d170b9a4f5f4e1bd90f0744dac394e8",
+          5,
+          "4a0dd9120b04cee6403a785a6b621549",
         ],
         "wide arrays in wide arrays": [
-          "e1bd356fec39e2b4220145a4bb2fd209",
+          "08e199ee8a1c290ea18fac719573915e",
           65,
-          "b69df01ca51e75bfd8f4a07a35762c39",
+          "b659ed53fd696f8d7202151e5648c3bb",
         ],
         "wide objects in arrays": [
-          "5021af23eabb425a02d8db9a469dd517",
-          104,
-          "32d452df1ba9bb8fc21b82fc2eeecc81",
+          "9db9d9820c394d6dfdb2a9723eeba204",
+          181,
+          "d6e3d259f84b473995c1e136397c01f2",
         ],
       }
     `)

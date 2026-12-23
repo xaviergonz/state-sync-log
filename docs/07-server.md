@@ -377,8 +377,10 @@ The type parameter is a cast, at the one place where the server looks inside a d
 store does not check it. Without it the state is a `StateSyncLogJSONObject`.
 
 The transactions after the last commit cannot be applied by the server: that needs the rules.
-In practice clients commit 30 seconds after the last edit, and when the application asks
-(`doc.commit({ force: true })` as the user leaves).
+In practice clients commit 2 minutes after the last edit, sooner while many are made, and when
+the application asks. If the last one leaves before that, the state here stays as it was until
+somebody who may write has the document open for that long. Where that matters, commit
+[as the user leaves](./06-offline-and-commits.md#committing-when-the-user-leaves).
 
 #### The latest state, on the server
 
@@ -421,7 +423,7 @@ Ways to keep the rules out of the server that holds the store:
 | --- | --- | --- |
 | A reader service | Another process, deployed with the clients, that connects to the store as they do (over the WebSocket) and loads documents | One more service; it is the only one to deploy when the rules change |
 | Rules loaded at run time | The server imports the bundle of rules the clients were built with (`await import(url)`). If the document asks for a newer version, it stops with `{ reason: "versionRequired", requiredVersion }` (or `load` rejects with `"versionRequired"` and `error.requiredVersion`), and the server loads again with that bundle | The server runs code it downloads: it has to trust where it comes from |
-| No rules at all | `readCommittedState`, after asking a connected client to `commit`, or accepting to be a few seconds behind | Nothing |
+| No rules at all | `readCommittedState`, after asking a connected client to `commit`, or accepting the state of the last commit | Nothing |
 
 ### `storeDoc.readSnapshot(): Promise<Uint8Array>` and `StateSyncLogDoc.readState<State>(options): State`
 
@@ -651,7 +653,7 @@ They are not options:
 | --- | --- | --- |
 | Entries in one `append` | 1000 | `"tooLarge"` |
 | Entries in the answer to one `sync` | 1000, and 4 MiB (one entry at least) | The answer stops there; the client asks for the rest |
-| Blobs in the answer to one `getBlobs` | 64, and 256 KiB (one blob at least) | The answer stops there; the client asks for the rest |
+| Blobs in the answer to one `getBlobs` | 256, and 256 KiB (one blob at least) | The answer stops there; the client asks for the rest |
 | Length of the key of a blob | 256 characters | `"invalidValue"` |
 | Size of one blob | 8 MiB, or 2 × `maxEntryBytes` if that is more | `"tooLarge"` |
 | Documents in use at a time over one channel (one socket of one client): subscribed to, or with a call being answered | 1000 | `"unavailable"` for the next one, until the client is done with another: for its calls, and for its subscription, which the client is told is refused (a `load` with no local copy rejects, with a `message` that says why; a document that is loaded, or that has a local copy to load from, is not live and tries again as it does after a disconnection) |

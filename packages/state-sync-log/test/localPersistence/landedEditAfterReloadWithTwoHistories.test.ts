@@ -1,5 +1,4 @@
 import { expect, it } from "vitest"
-import { localHeadKey, parseLocalKey } from "../../src/doc/localRecords"
 import { draft, StateSyncLogDoc, update } from "../../src/index"
 import { createTestStore, flakyConnection, MemoryLocalPersistence, settle } from "../utils"
 
@@ -33,8 +32,7 @@ async function landedButUnanswered() {
   await settle()
   await a.whenPersisted()
   a.dispose()
-  const keys = () => persistence.keys(storeDoc.docId)
-  expect(keys().filter((k) => k.startsWith("o/"))).toHaveLength(1)
+  expect(persistence.keys(storeDoc.docId).filter((k) => k.startsWith("o/"))).toHaveLength(1)
 
   // another device commits a head that covers the edit
   const b = await StateSyncLogDoc.load<State>({
@@ -47,13 +45,7 @@ async function landedButUnanswered() {
   b.dispose()
 
   // a second history on disk: the reload takes neither head
-  const records = persistence.docs.get(storeDoc.docId)!
-  const headKey = keys().find((k) => k.startsWith("h/"))!
-  const parsed = parseLocalKey(headKey)
-  if (parsed?.kind !== "head") {
-    throw new Error("expected a head record")
-  }
-  records.set(localHeadKey("oldgen/oldinc", parsed.version), records.get(headKey)!)
+  persistence.addHeadOfHistory(storeDoc.docId, "oldgen/oldinc")
   return { storeDoc, persistence }
 }
 

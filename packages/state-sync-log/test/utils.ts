@@ -3,6 +3,7 @@ import type { StateSyncLogJSONValue } from "../src/contracts/json"
 import {
   decodeLocalRecords,
   type LocalData,
+  localHeadKey,
   localHistory,
   parseLocalKey,
 } from "../src/doc/localRecords"
@@ -307,6 +308,19 @@ export class MemoryLocalPersistence implements StateSyncLogLocalPersistence {
       if (parsed !== null && parsed.kind !== "chunk") found.add(parsed.history)
     }
     return [...found]
+  }
+
+  /** Adds the record of a head of another history of the document, copied from the one stored. */
+  addHeadOfHistory(docId: string, history: string): void {
+    const records = this.docs.get(docId) ?? new Map<string, Uint8Array>()
+    for (const [key, bytes] of records) {
+      const parsed = parseLocalKey(key)
+      if (parsed?.kind === "head") {
+        records.set(localHeadKey(history, parsed.version), bytes)
+        return
+      }
+    }
+    throw new Error("there is no record of the head")
   }
 
   /** What is stored for the document, as the library reads it. */

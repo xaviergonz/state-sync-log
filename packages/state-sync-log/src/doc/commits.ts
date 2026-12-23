@@ -14,7 +14,7 @@ import type { StateSyncLogDocOptions } from "./types"
 const DEFAULT_AUTO_COMMIT = {
   maxEntries: 500,
   maxBytes: 512 * 1024,
-  idleMs: 30_000,
+  idleMs: 120_000,
   turnDelayMs: { min: 5_000, max: 30_000 },
 }
 

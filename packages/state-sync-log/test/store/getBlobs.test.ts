@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { MAX_BLOB_BATCH } from "../../src/contracts/connection"
 import { StateSyncLogStore } from "../../src/index"
 import { writeHistoryOf } from "../utils"
 
@@ -21,10 +22,10 @@ describe("getBlobs", () => {
     ])
     expect(await connection.getBlobs([])).toEqual([])
 
-    // no more than 64 blobs
-    const many = Array.from({ length: 100 }, (_, i) => (i % 2 === 0 ? "a" : "none"))
+    // no more than so many blobs
+    const many = Array.from({ length: MAX_BLOB_BATCH + 36 }, (_, i) => (i % 2 === 0 ? "a" : "none"))
     const first = await connection.getBlobs(many)
-    expect(first).toHaveLength(64)
+    expect(first).toHaveLength(MAX_BLOB_BATCH)
     expect(first.slice(0, 2)).toEqual([bytes(1), null])
 
     // nor many more bytes than 256 KiB: the one that goes past it is the last
