@@ -1,6 +1,6 @@
 # 9. Versions and migrations
 
-[Index](./README.md) · Previous: [Connections and transports](./08-connections-and-transports.md) · Next: [Errors](./10-errors.md)
+[Index](./README.md) · Previous: [The WebSocket transport](./08-websocket.md) · Next: [Errors](./10-errors.md)
 
 ## Overview
 
@@ -156,7 +156,7 @@ is of the second kind: it shows that copy, and stops when it reaches the server.
 
 `error.requiredVersion`, and `stopped.requiredVersion`, are not there (`null`) when what is newer is
 the library and not the version of your code: the format of its entries, or the protocol its
-server speaks ([Connections and transports](./08-connections-and-transports.md#the-version-of-the-protocol)).
+server speaks ([The WebSocket transport](./08-websocket.md#the-version-of-the-protocol)).
 The answer is the same, load newer code.
 
 ## Changing the shape of the state

@@ -9,6 +9,8 @@ Here are some ways to contribute to the project, from easiest to most difficult:
 - [Responding to issues](#responding-to-issues)
 - [Small bug fixes](#small-bug-fixes)
 
+To work on the code, see [Development](#development).
+
 ## Issues
 
 ### Reporting bugs
@@ -28,3 +30,31 @@ In addition to reporting issues, a great way to contribute to state-sync-log is 
 ### Small bug fixes
 
 For a small bug fix change (less than 20 lines of code changed), feel free to open a pull request. We’ll try to merge it as fast as possible and ideally publish a new release on the same day. The only requirement is, make sure you also add a test that verifies the bug you are trying to fix.
+
+## Development
+
+You need the Node.js version of [the CI setup](.github/actions/setup/action.yml) (24) and pnpm (`corepack enable` gives you the right one).
+
+```bash
+pnpm install
+pnpm lib:test      # the tests of state-sync-log
+pnpm test          # the tests of every package and of the example
+pnpm typecheck
+pnpm check         # lint and format, with Biome; `pnpm check --write` fixes what it can
+```
+
+One test file, from `packages/state-sync-log`:
+
+```bash
+pnpm vitest run test/chunks/editCost.test.ts
+```
+
+To try a change in a real application, run the [example](apps/websocket-example/README.md): `pnpm example:server` and, in another terminal, `pnpm example:dev`. It uses the library from its sources, so nothing has to be built.
+
+Before you open a pull request:
+
+- `pnpm check`, `pnpm typecheck` and `pnpm test` pass.
+- A bug fix comes with a test that fails without it, in the folder of its topic under `packages/state-sync-log/test`.
+- What users see is updated: the page of [docs](docs/README.md), whose examples are mirrored in `test/tutorial.test.ts`, and [CHANGELOG.md](CHANGELOG.md).
+
+How the library works inside is in [algorithm.md](algorithm.md), and the rules of the code are in [AGENTS.md](AGENTS.md), written for coding agents and just as valid for people.

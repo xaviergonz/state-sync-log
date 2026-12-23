@@ -248,10 +248,10 @@ client) is the last step of [Getting started](https://github.com/xaviergonz/stat
 | Show what changed, the status, the edits that were rejected | [Reading the state](https://github.com/xaviergonz/state-sync-log/blob/master/docs/02-reading-state.md), [The life of an edit](https://github.com/xaviergonz/state-sync-log/blob/master/docs/05-life-of-an-edit.md) |
 | Work offline, survive reloads, commit | [Offline, persistence and commits](https://github.com/xaviergonz/state-sync-log/blob/master/docs/06-offline-and-commits.md) |
 | Run the server: permissions, storages, exporting, backups, deleting | [The server](https://github.com/xaviergonz/state-sync-log/blob/master/docs/07-server.md) |
-| Use another transport than WebSocket | [Connections and transports](https://github.com/xaviergonz/state-sync-log/blob/master/docs/08-connections-and-transports.md) |
+| Set up the WebSocket: reconnection, refusing a client, long messages | [The WebSocket transport](https://github.com/xaviergonz/state-sync-log/blob/master/docs/08-websocket.md) |
 | Change the rules or the shape of the state after release | [Versions and migrations](https://github.com/xaviergonz/state-sync-log/blob/master/docs/09-versions.md) |
 | Handle every error and every reason a document stops | [Errors](https://github.com/xaviergonz/state-sync-log/blob/master/docs/10-errors.md) |
-| Store on something other than memory or SQLite | [Your own storage](https://github.com/xaviergonz/state-sync-log/blob/master/docs/11-custom-storage.md) |
+| Use another transport than WebSocket, or another storage than the ones provided | [Your own transport and storage](https://github.com/xaviergonz/state-sync-log/blob/master/docs/11-custom-transport-and-storage.md) |
 | Undo and redo | [Undo and redo](https://github.com/xaviergonz/state-sync-log/blob/master/docs/12-undo.md) |
 | Show cursors, who is here, "typing…" | [Ephemeral state](https://github.com/xaviergonz/state-sync-log/blob/master/docs/13-ephemeral-state.md) |
 | Bind to MobX or mobx-keystone | [MobX and mobx-keystone](https://github.com/xaviergonz/state-sync-log/blob/master/docs/14-mobx.md) |

@@ -371,7 +371,7 @@ export class Run {
   private readonly unpersistedAtClose = new Set<string>()
   /**
    * The connections that lost a push while they stayed up. The heartbeat of the transport finds
-   * it within a beat, and tells the document it is behind (docs/08-connections-and-transports.md).
+   * it within a beat, and tells the document it is behind (docs/08-websocket.md).
    */
   private readonly beats = new Set<GatedConnection>()
   /** Txs whose record was lost from the disk. */
@@ -1882,21 +1882,6 @@ async function shrink(preset: Preset, seed: number): Promise<number[]> {
   return steps
 }
 
-/**
- * The tests of a preset: one per seed, and one that the runs, between them, kept the board
- * rich, discarded little and went through what the preset is for.
- *
- * The seeds are new each time: from a first one picked at random, which is printed, as is the
- * seed of a run that fails. To play them again:
- * - `FUZZ_SEED=n`: only that seed (and no rates, which need them all).
- * - `FUZZ_FIRST=n`: the seeds from n on, as a batch that was printed.
- * - `FUZZ_RUNS=n`: that many seeds.
- * - `FUZZ_STEPS=1,5,9`: with `FUZZ_SEED`, only those steps.
- * - `FUZZ_SHRINK=1`: with `FUZZ_SEED`, a failure is shrunk to the fewest steps that fail.
- * - `FUZZ_PRESET=name`: only that preset.
- * - `FUZZ_STATS=1`: prints what the runs went through.
- * - `FUZZ_TRACE=1`: prints what each run did, without the gates.
- */
 /** The session and the number of a tx id. */
 function splitTxId(id: string): [string, number] {
   const at = id.lastIndexOf(":")
@@ -1914,6 +1899,21 @@ function randomFirst(): number {
   return 1 + Math.floor(Math.random() * 1_000_000_000)
 }
 
+/**
+ * The tests of a preset: one per seed, and one that the runs, between them, kept the board
+ * rich, discarded little and went through what the preset is for.
+ *
+ * The seeds are new each time: from a first one picked at random, which is printed, as is the
+ * seed of a run that fails. To play them again:
+ * - `FUZZ_SEED=n`: only that seed (and no rates, which need them all).
+ * - `FUZZ_FIRST=n`: the seeds from n on, as a batch that was printed.
+ * - `FUZZ_RUNS=n`: that many seeds.
+ * - `FUZZ_STEPS=1,5,9`: with `FUZZ_SEED`, only those steps.
+ * - `FUZZ_SHRINK=1`: with `FUZZ_SEED`, a failure is shrunk to the fewest steps that fail.
+ * - `FUZZ_PRESET=name`: only that preset.
+ * - `FUZZ_STATS=1`: prints what the runs went through.
+ * - `FUZZ_TRACE=1`: prints what each run did, without the gates.
+ */
 export function fuzzPreset(preset: Preset): void {
   const { env } = process
   const skip = env.FUZZ_PRESET !== undefined && env.FUZZ_PRESET !== preset.name

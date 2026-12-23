@@ -1,6 +1,6 @@
 # 10. Errors
 
-[Index](./README.md) · Previous: [Versions and migrations](./09-versions.md) · Next: [Your own storage](./11-custom-storage.md)
+[Index](./README.md) · Previous: [Versions and migrations](./09-versions.md) · Next: [Your own transport and storage](./11-custom-transport-and-storage.md)
 
 ## Overview
 

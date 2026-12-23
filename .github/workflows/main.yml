@@ -17,7 +17,7 @@ jobs:
       - uses: ./.github/actions/setup
 
       - run: pnpm install
-      - run: pnpm lib:build
+      - run: pnpm build
 
   checks:
     runs-on: ubuntu-latest
@@ -48,3 +48,13 @@ jobs:
           directory: ./packages/state-sync-log/coverage
           fail_ci_if_error: true
 
+  # the bindings and the example, against the sources of the library
+  packages-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+
+      - run: pnpm install
+      - run: pnpm --filter "./packages/*" --filter "./apps/*" --filter "!state-sync-log" test

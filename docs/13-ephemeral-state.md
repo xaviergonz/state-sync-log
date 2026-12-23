@@ -162,13 +162,13 @@ These examples are run between clients in
 | `setLocal(null)` | The others take it away at once. It goes out in a microtask, which a `setLocal(value)` in the same task cancels: then only the value goes out |
 | The document ends (`dispose`, or it stops) | It says goodbye before it lets go of the connection, and the others take it away at once, from every key |
 | The tab is closed or the socket is cut | The server tells the others, who take it away after 5 s, **key by key**: each key it shows again before then stays, also with the same value, and the others go. The 5 s count from when each one is told |
-| A client dies without closing its socket (a laptop that loses power) | The others take it away within about 2 minutes, as after a cut ([how](./08-connections-and-transports.md#the-heartbeat)). If it talks again, it shows again |
+| A client dies without closing its socket (a laptop that loses power) | The others take it away within about 2 minutes, as after a cut ([how](./08-websocket.md#the-heartbeat)). If it talks again, it shows again |
 | Its own connection is cut | `peers` empties after 5 s. Its own values are kept, can still change, and are sent when it comes back. What is not in the list it gets when it comes back goes 5 s after the cut, or after the list if no cut was noticed (a laptop that wakes up) |
 | The server restarts | Each client sends what it shows again when it reconnects. Nothing is lost |
 | A session with several keys leaves | All of them are updated before any listener is told: whoever crosses two keys never sees half a departure |
 | The store lowers a limit | The client remembers the last ones it was told, in its local copy. The values that no longer fit are taken back and, if there are too many keys, the ones shown first stay. Under those taken back `local` turns null, and the listeners are told once all are |
 | The document is read only | `setLocal` works the same: whoever only reads has a cursor too |
-| The client lags (its socket queue is full) | It gets the last values and the departures once it catches up, not each step between. The document is not affected ([how](./08-connections-and-transports.md#the-ephemeral-state)) |
+| The client lags (its socket queue is full) | It gets the last values and the departures once it catches up, not each step between. The document is not affected ([how](./11-custom-transport-and-storage.md#the-ephemeral-state)) |
 
 Why the wait is per key and not per session:
 
@@ -207,7 +207,7 @@ All the clients of a document have to reach the same process, as for the edits: 
 tells only its own connections ([The server](./07-server.md#several-processes)).
 
 The contract a connection of your own has to fulfill is `joinEphemeral`, in
-[Connections and transports](./08-connections-and-transports.md#the-ephemeral-state).
+[Your own transport and storage](./11-custom-transport-and-storage.md#the-ephemeral-state).
 
 ## Limits
 

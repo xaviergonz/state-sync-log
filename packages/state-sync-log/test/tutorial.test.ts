@@ -1058,7 +1058,7 @@ describe("docs/07 the server", () => {
   })
 })
 
-describe("docs/08 connections and transports", () => {
+describe("docs/11 your own transport", () => {
   it("carries documents over any channel of binary messages", async () => {
     const store = new StateSyncLogStore()
     await store.createDoc<Board>({ docId: "board-1", initialState: emptyBoard })
@@ -1248,7 +1248,7 @@ describe("docs/05 what a listener sees", () => {
   })
 })
 
-describe("docs/12 applyTx", () => {
+describe("docs/14 applyTx", () => {
   it("lets a mirror decide", async () => {
     const store = new StateSyncLogStore()
     const storeDoc = await store.createDoc<Board>({

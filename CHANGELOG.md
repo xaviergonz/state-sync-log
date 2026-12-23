@@ -1,15 +1,17 @@
 # Changelog
 
-## 0.11.0
+## Unreleased
 
-- **Breaking:** Replaced `compact()` and `autoCompact` option with `createCheckpoint()` and `addCheckpoint()` for server-mediated checkpointing.
-  - `createCheckpoint()`: Creates checkpoint data without persisting it (returns `CheckpointData | null`).
-  - `addCheckpoint(checkpoint)`: Persists a checkpoint received from the server.
-  - Removed `autoCompact` option and `defaultAutoCompact` export.
-  - Removed `AutoCompactParams` type export.
-- **Breaking:** Renamed `getLastCompactionTime()` to `getLastCheckpointTime()`.
-- Added `CheckpointData` type export.
-- This change prevents data loss when offline clients checkpoint independently. The server now coordinates checkpointing by asking a connected client to create a checkpoint, then broadcasting it to all clients.
+- **Breaking:** The library is written again on a synchronization algorithm of its own, and no longer uses Yjs. The API, the wire format and the storage layout are all new, and nothing of what an earlier version stored or sent can be read. Start from the [tutorial](https://github.com/xaviergonz/state-sync-log/blob/master/docs/README.md).
+  - `createStateSyncLog` over a `Y.Doc` is replaced by `StateSyncLogDoc` on the client and `StateSyncLogStore` on the server. The server gives the transactions their order and never reads the data.
+  - `validate` rejects by throwing (`failValidation`), and no longer returns a boolean.
+  - Checkpoints, `compact()` and `retentionWindowMs` are gone: clients commit by themselves (`autoCommit`), or when asked (`doc.commit()`).
+- Added edits with `update` and `draft`, and helpers for lists by key, sets, sorting, counters and long texts.
+- Added offline work that survives a reload, with local persistence in IndexedDB (`state-sync-log/indexeddb`) and SQLite (`state-sync-log/sqlite`).
+- Added a WebSocket transport that reconnects (`state-sync-log/websocket`), and its protocol for any other channel (`state-sync-log/protocol`).
+- Added versions and migrations of the state (`version`, `migrations`).
+- Added undo and redo (`state-sync-log/undo`), and ephemeral state such as cursors (`state-sync-log/ephemeral`).
+- Added the packages `mobx-state-sync-log`, `mobx-keystone-state-sync-log` and `react-state-sync-log`.
 
 ## 0.10.0
 

@@ -7,10 +7,10 @@ Where to start:
 
 - **Pages 1 to 6, in order**, are what every application uses: a document, reading it, editing
   it, the rules, what happens to an edit, and working offline.
-- **Page 7** is for whoever runs the server. **Page 9** is for the first release that changes
-  the rules or the shape of the state, and **page 10** is the reference of every error.
-- **Pages 8 and 11** are for a transport or a storage of your own: most applications never
-  need them.
+- **Page 7** is for whoever runs the server, and **page 8** has the options of the WebSocket
+  between the clients and it. **Page 9** is for the first release that changes the rules or the
+  shape of the state, and **page 10** is the reference of every error.
+- **Page 11** is for a transport or a storage of your own: most applications never need it.
 - **Pages 12 to 15** are optional parts: undo, MobX, React, and what is shared but never saved
   (cursors, who is here).
 
@@ -23,17 +23,16 @@ Where to start:
 | [5. The life of an edit](./05-life-of-an-edit.md) | Optimistic, ordered, decided: `tx.whenDecided()`, rejections, `whenSynced` |
 | [6. Offline, persistence and commits](./06-offline-and-commits.md) | The outbox, reloads, local persistence, local work that is discarded, `commit` |
 | [7. The server](./07-server.md) | `StateSyncLogStore`, permissions, reading a document on the server, restoring a backup, deleting, storages, limits |
-| [8. Connections and transports](./08-connections-and-transports.md) | The WebSocket client and server (reconnection, refusing a client), any message channel, the connection contract |
+| [8. The WebSocket transport](./08-websocket.md) | The WebSocket client and server: reconnection, the heartbeat, refusing a client, long messages, the version of the protocol |
 | [9. Versions and migrations](./09-versions.md) | Releasing new rules (`version`) and a new shape of the state (`migrations`) |
 | [10. Errors](./10-errors.md) | Every error code, fault and reason a document stops; `loader` |
-| [11. Your own storage](./11-custom-storage.md) | `StateSyncLogStoreStorage` and `StateSyncLogLocalPersistence` |
+| [11. Your own transport and storage](./11-custom-transport-and-storage.md) | Any message channel, the connection contract, `StateSyncLogStoreStorage` and `StateSyncLogLocalPersistence` |
 | [12. Undo and redo](./12-undo.md) | `createUndoManager`: steps, groups, skipping, undoing offline, with mobx-keystone |
 | [13. Ephemeral state](./13-ephemeral-state.md) | `ephemeralState`: cursors, who is here, "typing…", shown to the others and never saved |
 | [14. MobX and mobx-keystone](./14-mobx.md) | The observable mirror, the model tree binding, `applyTx` |
 | [15. React and Vite](./15-react.md) | The hooks, values that track what they read, the ephemeral state, hot reload |
 
-How the algorithm works underneath is in [algorithm.md](../algorithm.md). What is left for later
-is in [FUTURE.md](../FUTURE.md).
+How the algorithm works underneath is in [algorithm.md](../algorithm.md).
 
 ## The pieces and their boundaries
 
@@ -98,10 +97,11 @@ There are six pieces. Each one knows as little as possible:
 - **Synchronous unless there is I/O.** Reading the state, editing and being notified are
   synchronous. Only what waits for the network or the disk returns a promise: `load`, `commit`,
   `whenSynced`, `tx.whenDecided()`, `whenPersisted`, and the methods of the store.
-- **One error type.** Everything the library throws on purpose is a `StateSyncLogError` with a
-  `code` ([Errors](./10-errors.md)). There are no subclasses. Where this tutorial says "throws
-  `"readOnly"`" or "rejects with `"notFound"`", it means a `StateSyncLogError` whose `code` is
-  that string, tested with `isStateSyncLogError(error, "readOnly")`.
+- **One error type.** What a correct program can meet (a rule that rejects, a server that cannot
+  be reached) is a `StateSyncLogError` with a `code` ([Errors](./10-errors.md)). There are no
+  subclasses. A misuse by the calling code throws a `TypeError` instead. Where this tutorial
+  says "throws `"readOnly"`" or "rejects with `"notFound"`", it means a `StateSyncLogError`
+  whose `code` is that string, tested with `isStateSyncLogError(error, "readOnly")`.
 - **One object per document.** `StateSyncLogDoc` on the client, `StateSyncLogStoreDoc` on the server.
   The rest are options and adapters.
 

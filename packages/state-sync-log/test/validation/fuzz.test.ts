@@ -68,7 +68,7 @@ function memoized() {
   }
 }
 
-// FUZZ_SEEDS=500 pnpm vitest run test/validationFuzz.test.ts, for a longer look
+// FUZZ_SEEDS=500 pnpm vitest run test/validation/fuzz.test.ts, for a longer look
 const SEEDS = Array.from({ length: Number(process.env.FUZZ_SEEDS ?? 20) }, (_, i) => i + 1)
 
 function randomRun(seed: number, steps: number) {

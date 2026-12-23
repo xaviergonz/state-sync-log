@@ -10,7 +10,8 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/xaviergonz/state-sync-log.git"
+    "url": "https://github.com/xaviergonz/state-sync-log.git",
+    "directory": "packages/mobx-state-sync-log"
   },
   "license": "MIT",
   "author": "Javier Gonzalez Garces",

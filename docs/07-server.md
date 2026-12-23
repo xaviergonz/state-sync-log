@@ -1,6 +1,6 @@
 # 7. The server
 
-[Index](./README.md) · Previous: [Offline, persistence and commits](./06-offline-and-commits.md) · Next: [Connections and transports](./08-connections-and-transports.md)
+[Index](./README.md) · Previous: [Offline, persistence and commits](./06-offline-and-commits.md) · Next: [The WebSocket transport](./08-websocket.md)
 
 ## Overview
 
@@ -277,7 +277,7 @@ socket that already has it open: close the sockets of that user, and the next so
 `access` again.
 
 `access` may be `async` (to look the user's rights up in a database). One socket carries all
-the documents of a client. More in [Connections and transports](./08-connections-and-transports.md).
+the documents of a client. More in [The WebSocket transport](./08-websocket.md).
 
 ### Several processes
 
@@ -637,7 +637,7 @@ and with `"documentDeleted"` if there is none.
 | --- | --- | --- |
 | `StateSyncLogMemoryStoreStorage` | `state-sync-log` | Tests, demos. The default |
 | `StateSyncLogSqliteStoreStorage({ path })` or `({ database })` | `state-sync-log/sqlite` | A server with one process. Uses `node:sqlite` |
-| Your own | | [Your own storage](./11-custom-storage.md#store-storage) |
+| Your own | | [Your own transport and storage](./11-custom-transport-and-storage.md#store-storage) |
 
 The provided storages serve one process. Several server processes over one database need the
 pushes, and the ephemeral state, shared between them, which is not included

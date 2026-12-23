@@ -1,6 +1,6 @@
 # 12. Undo and redo
 
-[Index](./README.md) · Previous: [Your own storage](./11-custom-storage.md) · Next: [Ephemeral state](./13-ephemeral-state.md)
+[Index](./README.md) · Previous: [Your own transport and storage](./11-custom-transport-and-storage.md) · Next: [Ephemeral state](./13-ephemeral-state.md)
 
 ## Overview
 

@@ -1,1 +1,1 @@
-@.agent/rules/instructions.md
+@AGENTS.md

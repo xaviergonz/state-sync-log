@@ -106,7 +106,7 @@ until the first sync, and says how many there are in
 | --- | --- | --- |
 | `StateSyncLogIndexedDbLocalPersistence` | `state-sync-log/indexeddb` | Browsers. One database for every document |
 | `StateSyncLogSqliteLocalPersistence({ path })` or `({ database })` | `state-sync-log/sqlite` | Desktop apps and CLIs. One SQLite file for every document. Uses `node:sqlite` |
-| Your own | | [Your own storage](./11-custom-storage.md#local-persistence) |
+| Your own | | [Your own transport and storage](./11-custom-transport-and-storage.md#local-persistence) |
 
 #### `databaseName`: keeping local copies apart
 
