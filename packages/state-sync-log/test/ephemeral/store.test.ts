@@ -1,8 +1,12 @@
-import { expect, it } from "vitest"
+import { expect, it, vi } from "vitest"
+import { ephemeralState } from "../../src/ephemeral"
 import {
+  StateSyncLogDoc,
   type StateSyncLogEphemeralPush,
   StateSyncLogError,
+  StateSyncLogMemoryStoreStorage,
   StateSyncLogStore,
+  type StateSyncLogStoreDoc,
 } from "../../src/index"
 
 const bytes = (...values: number[]) => new Uint8Array(values)
@@ -11,6 +15,15 @@ async function storeWith(options: ConstructorParameters<typeof StateSyncLogStore
   const store = new StateSyncLogStore(options)
   const storeDoc = await store.createDoc({ initialState: {}, docId: "d" })
   return { store, storeDoc }
+}
+
+/** How many values a session that joins is given. */
+async function valuesIn(storeDoc: StateSyncLogStoreDoc) {
+  const checker = joined(storeDoc.createConnection(), "checker")
+  await Promise.resolve()
+  checker.leave(false)
+  const [all] = checker.pushes
+  return all?.kind === "all" ? all.values.length : undefined
 }
 
 /** Joins as `sessionId`, and keeps what it is pushed. */
@@ -144,4 +157,62 @@ it("refuses a session id that is empty or longer than 256 characters", async () 
 it("refuses limits that are not positive integers", () => {
   expect(() => new StateSyncLogStore({ maxEphemeralStateKeys: 0 })).toThrow(TypeError)
   expect(() => new StateSyncLogStore({ maxEphemeralStateBytes: 1.5 })).toThrow(TypeError)
+})
+
+it.each([
+  ["deleted", (storeDoc: StateSyncLogStoreDoc) => storeDoc.delete()],
+  ["restored", (storeDoc: StateSyncLogStoreDoc) => storeDoc.resetIncarnation()],
+])("tells every session that a document %s ended, and nothing of theirs stays", async (_, end) => {
+  const { store, storeDoc } = await storeWith()
+  const ana = joined(storeDoc.createConnection(), "ana")
+  const luis = joined(storeDoc.createConnection(), "luis")
+  await Promise.resolve()
+  ana.show("cursor", bytes(1))
+  ana.pushes.length = 0
+  luis.pushes.length = 0
+  await end(storeDoc)
+  expect(ana.pushes).toEqual([{ kind: "ended" }])
+  expect(luis.pushes).toEqual([{ kind: "ended" }])
+
+  const eva = joined(storeDoc.createConnection(), "eva")
+  await Promise.resolve()
+  ana.show("cursor", bytes(2))
+  ana.leave(false)
+  expect(eva.pushes).toEqual([{ kind: "all", values: [] }])
+  expect(luis.pushes).toHaveLength(1)
+  store.dispose()
+})
+
+it("does not pass to a new document the sessions that joined while there was none", async () => {
+  const { store, storeDoc } = await storeWith()
+  await storeDoc.delete()
+  const ana = joined(storeDoc.createConnection(), "ana")
+  await Promise.resolve()
+  await store.createDoc({ initialState: {}, docId: "d" })
+  expect(ana.pushes.at(-1)).toEqual({ kind: "ended" })
+  store.dispose()
+})
+
+it("a document without a protocol server goes on showing when an older one's end is told late", async () => {
+  const storage = new StateSyncLogMemoryStoreStorage()
+  const { store, storeDoc } = await storeWith({ storage })
+  const deleteDoc = storage.deleteDoc.bind(storage)
+  const late = Promise.withResolvers<void>()
+  storage.deleteDoc = async (docId) => {
+    const answer = await deleteDoc(docId)
+    await late.promise
+    return answer
+  }
+  const deleting = storeDoc.delete()
+  await Promise.resolve()
+  await store.createDoc({ initialState: {}, docId: "d" })
+  const doc = await StateSyncLogDoc.load<object>({ connection: storeDoc.createConnection() })
+  ephemeralState<string>(doc, "cursor").setLocal("here")
+  await vi.waitFor(async () => expect(await valuesIn(storeDoc)).toBe(1))
+  late.resolve()
+  await deleting
+  await vi.waitFor(async () => expect(await valuesIn(storeDoc)).toBe(1))
+  expect(doc.getStatus().stopped).toBeNull()
+  doc.dispose()
+  store.dispose()
 })

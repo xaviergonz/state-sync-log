@@ -208,15 +208,15 @@ function dropNaming(kept: Map<string, unknown>, keys: ReadonlySet<unknown>): voi
 }
 
 /**
- * How many calls for chunks are in course at a time. Few: they share the link, and the answer of
- * each, of `MAX_BLOB_BATCH_BYTES`, has to arrive within the time a call may take.
+ * How many calls for chunks are in course at a time. Few: they share the link, and the answers of
+ * all, of `MAX_BLOB_BATCH_BYTES` each, have to arrive within the time a call may take.
  */
-const DOWNLOADS_AT_ONCE = 2
+const DOWNLOADS_AT_ONCE = 4
 
 /**
  * Builds the value a head names from its chunks: no op is applied and no validator runs.
  * `fetchChunks` is asked once for each chunk that neither `local` nor `kept` holds, many in each
- * call and a couple of calls at a time. What is fetched is added to `kept` for retries, also what
+ * call and a few calls at a time. What is fetched is added to `kept` for retries, also what
  * comes once the call failed. What may be wrong is taken out of it: the chunks that name one that
  * is missing, and all of them when the value built is not the one its key names, since nothing
  * says then which chunk is wrong.

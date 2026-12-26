@@ -234,6 +234,9 @@ webSocketServer.on("connection", (socket) => {
 })
 ```
 
+When the rights of its user change, `recheckAccess(docId?)` asks `access` again without closing
+the socket ([The server](./07-server.md#when-the-rights-of-a-user-change)).
+
 It works with the socket of the `ws` package and with the standard `WebSocket` of Node, Deno,
 Bun and browsers; it does not depend on any of them.
 

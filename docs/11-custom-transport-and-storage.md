@@ -104,6 +104,9 @@ doc.getStatus().connection // "offline"
 client.notifyOpen() // documents catch up by themselves
 ```
 
+When the rights of the client change, `channelServer.recheckAccess(docId?)` asks `access` again
+([The server](./07-server.md#when-the-rights-of-a-user-change)).
+
 When you are done with them, `client.dispose()` and `channelServer.dispose()` let go of the
 channel for good: calls in flight fail, and nothing more is sent or heard. Neither closes the
 channel: closing it is up to whoever opened it.
@@ -446,6 +449,8 @@ type StateSyncLogEphemeralPush =
   | { kind: "disconnected" }
   // another join with the same `sessionId` replaced this one: its last push
   | { kind: "replaced" }
+  // the document was deleted, restored or created, and every session is out: its last push
+  | { kind: "ended" }
 
 type StateSyncLogEphemeralMembership = {
   // never throws and is never retried: what is lost is sent again after the next "all"
@@ -463,6 +468,12 @@ type StateSyncLogEphemeralMembership = {
 - **Joining again with the same `sessionId` replaces the earlier join**, which is pushed
   `"replaced"` and whose `show` and `leave` are then ignored, and keeps its values. A session id
   is of one client: two that join with the same one take it from each other without end.
+- **When the document is deleted, restored or created, every session is out of it.** Each one is
+  pushed `"ended"`, and what was joined is ignored from then on. A store or a wrapper of your own
+  has to pass it on: without it, the protocol server leaves in the new document sessions that
+  `access` allowed for the old one. A session that leaves while the others are being told may
+  still be pushed it. A connection to a protocol server does not push it: the server joins the
+  sessions again.
 - **The store ignores what goes over its limits** (`maxEphemeralStateBytes`,
   `maxEphemeralStateKeys`), which it announces in the answer of `sync`. A session id or a key
   is a well-formed string (no lone surrogates) of 1 to 256 characters.
@@ -478,14 +489,16 @@ the departures, which it sends once the queue goes down. Each ping of the protoc
 which sessions it has joined, and the server, which reads the channel in order, joins those it
 lacks and leaves those the client no longer has: whatever join or leave was lost on a channel
 that drops messages, or whatever it dropped by itself (the client went silent, the store failed
-to join it, its document failed to open, the document under the id is another one), is repaired
-at the next ping (the client sends one more after its last session leaves). One whose document
-`access` refused waits for the next call for it. Only when another channel takes the session
-does it tell the client at once, which joins again if that is still its channel (once until its
-next ping: two clients that join with the same session id take it from each other once per
-beat). A session that leaves (not as lost) before its document is open on its channel still
-leaves the store once it is. Its messages are not pushes: they are not counted by the heartbeat,
-and they never make a document read.
+to join it, its document failed to open with the client not subscribed to it, the document
+under the id is another one), is repaired at the next ping (the client sends one more after its
+last session leaves). One whose document `access` refused waits for the next call for it, and
+the client is not told. One whose document failed to open, or ended, with the client subscribed to it waits for the
+document to open again. Only when another
+channel takes the session does it tell the client at once, which joins again if that is still
+its channel (once until its next ping: two clients that join with the same session id take it
+from each other once per beat). A session that leaves (not as lost) before its document is open
+on its channel still leaves the store once it is. Its messages are not pushes: they are not
+counted by the heartbeat, and they never make a document read.
 
 ### Wrapping a connection
 

@@ -65,6 +65,8 @@ export type StateSyncLogProtocolServerOptions = {
    * edit every document. Throw (or reject with) a `StateSyncLogError` (e.g. "unauthorized" or
    * "notFound") to refuse: the calls waiting for it are answered with that error ("unavailable"
    * after any other failure). A refusal is not kept: the next call for that docId asks again.
+   * What it allows is kept while the document is in use: call `recheckAccess` when the rights of
+   * the user change.
    */
   access?: (docId: string) => StateSyncLogDocAccess | Promise<StateSyncLogDocAccess>
   /**
@@ -115,7 +117,14 @@ const encodedPushes = new WeakMap<StateSyncLogPush, Map<string, Uint8Array[]>>()
 type ServedDoc = {
   /** Never rejects: a refusal is the error the calls waiting for it are answered with. */
   opened: Promise<Binding | StateSyncLogError>
+  /** Ends the wait for `opened` with an error: `access` may never answer. */
+  stopWaiting: () => void
   unsubscribe?: () => void
+  /**
+   * It was let go of because of `recheckAccess`, a deletion, or another document under the id:
+   * its reads in course and its calls not made yet are asked again. A write already made is not.
+   */
+  voided?: true
   /** The calls for it that are being answered. */
   calls: number
   /** The entries of its appends in course, by the id of the call. */
@@ -138,13 +147,20 @@ type ServedJoin = {
   readonly key: string
   readonly docId: string
   readonly sessionId: string
-  /** Its join in the store, or null while its document is being opened. */
+  /**
+   * Its join in the store, or null while it is not there: its document is being opened, `access`
+   * refused it, or it ended while `access` was asked again.
+   */
   membership: StateSyncLogEphemeralMembership | null
+  /** `access` is asked again: nothing goes through `membership` either way. */
+  paused: boolean
+  /** What it last joined through, or null before it joins. */
+  binding: Binding | null
   unsent: UnsentEphemeral | null
 }
 
-/** How many times a sync is asked again because the document under its id was another one. */
-const SYNC_ATTEMPTS = 3
+/** How many times a call is made at most: again when the entry it went through was let go of. */
+const CALL_ATTEMPTS = 3
 
 /**
  * Server side of one channel: one per client. Answers the calls arriving on the channel, for
@@ -233,6 +249,8 @@ export class StateSyncLogProtocolServer {
             this.clearLaggingDoc(docId)
             // one not subscribed to yet (it is still being opened) is let go of at once
             if (doc) this.release(docId, doc)
+            // its sessions waited for the client to read again: now the next ping joins them
+            else this.loseSessions(docId)
           }
           if (doc) void this.syncSubscription(docId, doc)
           break
@@ -246,7 +264,7 @@ export class StateSyncLogProtocolServer {
           break
         case "show": {
           const join = this.joins.get(joinKey(message.docId, message.sessionId))
-          join?.membership?.show(message.key, message.bytes)
+          if (join?.paused === false) join.membership?.show(message.key, message.bytes)
           break
         }
         case "leave": {
@@ -290,6 +308,37 @@ export class StateSyncLogProtocolServer {
     this.wanted.clear()
   }
 
+  /**
+   * Asks `access` again for a document the client uses on this channel, or for all of them if
+   * none is given: call it when the rights of the user change. Until `access` answers, nothing
+   * of the document goes to the client or comes from it, except a write that had already
+   * reached the store. It does nothing for a document that is not in use here.
+   */
+  recheckAccess(docId?: string): void {
+    if (docId === undefined) {
+      const joined = [...this.joins.values()].map((join) => join.docId)
+      const inUse = new Set([...this.docs.keys(), ...this.wanted, ...joined])
+      for (const id of inUse) this.recheckAccess(id)
+      return
+    }
+    // kept in the store meanwhile: the others go on seeing what the session shows
+    for (const join of this.joinsOf(docId)) {
+      join.paused = join.membership !== null
+      join.unsent = null
+    }
+    const doc = this.docs.get(docId)
+    if (doc !== undefined) {
+      doc.voided = true
+      doc.stopWaiting()
+      this.docs.delete(docId)
+      this.unsubscribeFrom(docId, doc)
+    }
+    // at once, not when `access` answers: it may never do, and the client would seem live
+    if (this.wanted.has(docId)) this.forward(docId, { kind: "behind" })
+    const reopen = this.wanted.has(docId) || this.isJoined(docId)
+    if (reopen && this.noRoomFor(docId) === null) this.docOf(docId)
+  }
+
   private send(message: ServerWireMessage): void {
     if (this.stopped) return
     try {
@@ -323,6 +372,16 @@ export class StateSyncLogProtocolServer {
   private isJoined(docId: string): boolean {
     for (const join of this.joins.values()) if (join.docId === docId) return true
     return false
+  }
+
+  /** The sessions of a document, in a list of their own: one may leave while they are gone over. */
+  private joinsOf(docId: string): ServedJoin[] {
+    return [...this.joins.values()].filter((join) => join.docId === docId)
+  }
+
+  /** The sessions of a document leave as lost: the next ping joins again those the client has. */
+  private loseSessions(docId: string): void {
+    for (const join of this.joinsOf(docId)) this.leave(join, true)
   }
 
   /**
@@ -399,8 +458,10 @@ export class StateSyncLogProtocolServer {
   private receive(docId: string, doc: ServedDoc, push: StateSyncLogPush): void {
     if (this.stopped || this.docs.get(docId) !== doc) return
     this.forward(docId, push)
+    if (push.kind !== "deleted") return
     // the document it was opened for is gone, and the client was told so
-    if (push.kind === "deleted") this.letGo(docId, doc, false)
+    doc.voided = true
+    this.letGo(docId, doc, false)
   }
 
   /** Something was written to another document under the id of `doc`. */
@@ -480,15 +541,15 @@ export class StateSyncLogProtocolServer {
    */
   private letGo(docId: string, doc: ServedDoc, behind: boolean): void {
     if (this.docs.get(docId) !== doc) return
+    // not after a "notFound": the syncs that wait for the same answer would ask again one by one
+    if (behind) doc.voided = true
     this.docs.delete(docId)
     this.unsubscribeFrom(docId, doc)
     if (behind && this.wanted.has(docId)) this.forward(docId, { kind: "behind" })
     // its sessions leave the connection of that document. The next ping joins them again,
     // through the one there is now, if the client still has them: not at once, as a document
     // that stops because another one is under its id would show its sessions there meanwhile
-    for (const join of [...this.joins.values()]) {
-      if (join.docId === docId) this.leave(join, true)
-    }
+    this.loseSessions(docId)
   }
 
   /** Stops forwarding the pushes of `doc`, if it was. */
@@ -511,22 +572,32 @@ export class StateSyncLogProtocolServer {
   private docOf(docId: string): ServedDoc {
     let doc = this.docs.get(docId)
     if (!doc) {
+      let stopWaiting = () => {}
+      const opening = this.openDoc(docId).catch((error: unknown) => {
+        // a failure that is not a refusal says nothing of what it was
+        const refused = error instanceof StateSyncLogError && error.code !== "unavailable"
+        // not kept: the calls waiting for it share this answer, and the next call opens again
+        if (this.docs.get(docId) === served) {
+          this.docs.delete(docId)
+          if (refused) {
+            // its sessions leave the store, and wait here for the next call that opens it: if
+            // they were forgotten, each ping would ask `access` again
+            for (const join of this.joinsOf(docId)) this.dropMembership(join, false)
+          } else if (!this.wanted.has(docId)) {
+            // the next ping opens it again. A client that is subscribed reads again by
+            // itself: its sessions wait for that as they are
+            this.loseSessions(docId)
+          }
+        }
+        return refused ? error : new StateSyncLogError("unavailable")
+      })
       const served: ServedDoc = {
         calls: 0,
-        opened: this.openDoc(docId).catch((error: unknown) => {
-          // a failure that is not a refusal says nothing of what it was
-          const refused = error instanceof StateSyncLogError && error.code !== "unavailable"
-          // not kept: the calls waiting for it share this answer, and the next call opens again
-          if (this.docs.get(docId) === served) {
-            this.docs.delete(docId)
-            // and the sessions of one that failed are forgotten: the next ping joins them again,
-            // and so opens it. Those refused wait for the next call, not one more each ping
-            for (const join of [...this.joins.values()]) {
-              if (join.docId === docId && !refused) this.leave(join, true)
-            }
-          }
-          return refused ? error : new StateSyncLogError("unavailable")
+        opened: new Promise((resolve) => {
+          stopWaiting = () => resolve(new StateSyncLogError("unavailable"))
+          void opening.then(resolve)
         }),
+        stopWaiting,
       }
       doc = served
       this.docs.set(docId, doc)
@@ -571,6 +642,8 @@ export class StateSyncLogProtocolServer {
         docId,
         sessionId,
         membership: null,
+        paused: false,
+        binding: null,
         unsent: null,
       }
       this.joins.set(key, join)
@@ -583,36 +656,54 @@ export class StateSyncLogProtocolServer {
       // a new join, or one sent again on this channel: then the store replaces the join and
       // keeps its values, and the old one is kept until then, for the session to leave if it
       // does so before
-      void this.joinOnceOpen(doc, join)
+      void this.syncJoins(docId, doc, join)
     }
   }
 
-  /** Once `doc` opens, joins in the store, through its connection, the sessions of `docId`. */
-  private async syncJoins(docId: string, doc: ServedDoc): Promise<void> {
+  /**
+   * Once `doc` opens, joins in the store, through its connection, the sessions of `docId`, or
+   * only the one given.
+   */
+  private async syncJoins(docId: string, doc: ServedDoc, only?: ServedJoin): Promise<void> {
     const opened = await doc.opened
     if (this.stopped || this.docs.get(docId) !== doc || opened instanceof StateSyncLogError) return
-    for (const join of [...this.joins.values()]) {
+    // one that never joined was not told if the document ended while `access` was asked
+    const joins = () => this.joinsOf(docId).filter((join) => only === undefined || join === only)
+    if (this.access && joins().some((join) => join.binding === null)) {
+      const incarnation = await this.store.incarnationOf(docId).catch(() => undefined)
+      if (this.stopped || this.docs.get(docId) !== doc) return
+      if (incarnation !== opened.incarnation) return this.letGo(docId, doc, true)
+    }
+    for (const join of joins()) {
       // not one that left meanwhile: the store may push, and so make a session leave, as it joins
-      if (join.docId !== docId || this.joins.get(join.key) !== join) continue
-      if (join.membership === null) this.joinInStore(join, opened)
+      if (this.joins.get(join.key) !== join) continue
+      // a session does not pass to another document under the id: the next ping joins it
+      if (join.binding !== null && join.binding.incarnation !== opened.incarnation) {
+        this.leave(join, true)
+      } else {
+        this.joinInStore(join, opened)
+      }
     }
   }
 
-  /** Once `doc` opens, joins `join` in the store through its connection, if it is still there. */
-  private async joinOnceOpen(doc: ServedDoc, join: ServedJoin): Promise<void> {
-    const opened = await doc.opened
-    if (
-      this.stopped ||
-      this.docs.get(join.docId) !== doc ||
-      opened instanceof StateSyncLogError ||
-      this.joins.get(join.key) !== join
-    ) {
-      return
+  /**
+   * The document that the sessions of `docId` were joined to is over, and they are out of the
+   * store. Those of a subscribed client wait for it to read and know: a ping would join them to
+   * the document there is now. What was decided, or is being asked, was for the one that ended.
+   */
+  private roomEnded(docId: string): void {
+    for (const join of this.joinsOf(docId)) {
+      join.membership = null
+      join.unsent = null
+      if (!this.wanted.has(docId)) this.leave(join, true)
     }
-    this.joinInStore(join, opened)
+    this.recheckAccess(docId)
   }
 
   private joinInStore(join: ServedJoin, binding: Binding): void {
+    // one paused missed pushes: with no new join there is no list to repair them
+    const { paused } = join
+    join.paused = false
     const replaced = join.membership
     // not told of its own replacement
     join.membership = null
@@ -624,11 +715,12 @@ export class StateSyncLogProtocolServer {
     } catch (error) {
       console.error(error)
       // a session the store never joined is forgotten: the next ping joins it again
-      if (replaced === null) this.leave(join, true)
-      else join.membership = replaced
+      join.membership = replaced
+      if (replaced === null || paused) this.leave(join, true)
       return
     }
     join.membership = membership
+    join.binding = binding
   }
 
   /** Leaves the join in the store, if there is one. */
@@ -636,20 +728,21 @@ export class StateSyncLogProtocolServer {
     const { membership } = join
     join.membership = null
     join.unsent = null
+    join.paused = false
     // a call, not the bare method: the membership may be an object of a class
     if (membership !== null) callLogging(() => membership.leave(lost))
   }
 
   /**
-   * The session leaves for good: by the client's word, or because the channel is gone. Whether
-   * it was still joined.
+   * The session is forgotten: by the client's word, or as lost, and then the next ping of a
+   * client that still has it joins it again. Whether it was still joined.
    */
   private leave(join: ServedJoin, lost: boolean): boolean {
     const { key } = join
     if (this.joins.get(key) !== join) return false
     this.joins.delete(key)
     // not joined in the store yet: another channel may still hold the session there
-    if (join.membership === null && !lost) void this.leaveOnceOpen(join)
+    if (join.membership === null && join.binding === null && !lost) void this.leaveOnceOpen(join)
     this.dropMembership(join, lost)
     if (this.joins.size === 0) this.stopSilenceChecks()
     const doc = this.docs.get(join.docId)
@@ -662,9 +755,15 @@ export class StateSyncLogProtocolServer {
    * drops it from another channel that held it (a socket of the client that died), unless the
    * client joined it again meanwhile.
    */
-  private async leaveOnceOpen({ key, docId, sessionId }: ServedJoin): Promise<void> {
-    const opened = await this.docs.get(docId)?.opened
-    if (this.stopped || !(opened instanceof Binding) || this.joins.has(key)) return
+  private async leaveOnceOpen(join: ServedJoin, doc = this.docs.get(join.docId)): Promise<void> {
+    const { key, docId, sessionId } = join
+    const opened = await doc?.opened
+    if (this.stopped || this.joins.has(key)) return
+    if (doc?.voided) {
+      if (this.noRoomFor(docId) === null) await this.leaveOnceOpen(join, this.docOf(docId))
+      return
+    }
+    if (!(opened instanceof Binding)) return
     callLogging(() => opened.joinEphemeral(sessionId, () => {}).leave(false))
   }
 
@@ -687,6 +786,10 @@ export class StateSyncLogProtocolServer {
 
   private forwardEphemeral(join: ServedJoin, push: StateSyncLogEphemeralPush): void {
     if (this.stopped || push.kind === "disconnected") return
+    if (push.kind === "ended") {
+      this.roomEnded(join.docId)
+      return
+    }
     if (push.kind === "replaced") {
       // by another connection: the client is told so, and if it is still at this one, it joins
       // again (that word may be lost on the way: then its next ping joins it)
@@ -695,6 +798,7 @@ export class StateSyncLogProtocolServer {
       }
       return
     }
+    if (join.paused) return
     if (this.lagging === null && this.overCap()) this.startLagging()
     if (this.lagging === null) {
       this.sendEphemeral(join, push)
@@ -772,10 +876,9 @@ export class StateSyncLogProtocolServer {
   ): Promise<void> {
     if (!(await this.answerThrough(request))) return
     if (this.stopped) return
-    // a sync: asked again through the entry opened for the document there is now
-    if (attempt < SYNC_ATTEMPTS) {
-      // its entry was let go of, and another document may have taken its place since: the
-      // call is checked for room as when it arrived
+    if (attempt < CALL_ATTEMPTS) {
+      // asked again through the entry there is now. Another document may have taken the place
+      // of the one let go of: the call is checked for room as when it arrived
       const refusal = this.noRoomFor(request.docId)
       if (refusal !== null) {
         this.send({ type: "error", id: request.id, ...refusal })
@@ -783,7 +886,7 @@ export class StateSyncLogProtocolServer {
       }
       return this.answer(request, attempt + 1)
     }
-    const message = "the document changed while it was read"
+    const message = "the document or the rights to it changed meanwhile"
     this.send({ type: "error", id: request.id, code: "unavailable", message })
   }
 
@@ -792,31 +895,39 @@ export class StateSyncLogProtocolServer {
     request: Extract<WireMessage, { type: "request" }>
   ): Promise<boolean> {
     const { id, docId, method, args } = request
+    const reads = method === "sync" || method === "getBlobs"
     const doc = this.docOf(docId)
     doc.calls++
     try {
       const opened = await doc.opened
       if (this.stopped) return false
+      // nothing was done yet, and what `access` answered is void
+      if (doc.voided) return true
       if (opened instanceof StateSyncLogError) throw opened
       const sent = method === "append" ? (args[0] as { entries?: unknown } | null)?.entries : null
       if (Array.isArray(sent)) (doc.appending ??= new Map()).set(id, sent)
       const value = await opened.call(method, args)
       if (this.stopped) return false
+      // read with the old rights
+      if (doc.voided && reads) return true
       if (method === "sync" && (value as { kind?: unknown } | null)?.kind === "notFound") {
         this.letGo(docId, doc, false)
       }
       this.send({ type: "result", id, value })
     } catch (error) {
       if (this.stopped) return false
+      const mismatched = error instanceof StateSyncLogError && error.code === "historyMismatch"
+      // what it failed with is of the old rights too, unless its document is not there any more
+      if (doc.voided && reads && !mismatched) return true
       if (error instanceof StateSyncLogError) {
         // compared with the entry the call went through, whichever is the current one now.
         // `behind` also when the sync is asked again: its answer reaches the document that
         // asked only, and another one of the client on this id would stay where it was
-        if (error.code === "notFound" || error.code === "historyMismatch") {
-          this.letGo(docId, doc, error.code === "historyMismatch")
+        if (error.code === "notFound" || mismatched) {
+          this.letGo(docId, doc, mismatched)
         }
         // a sync of another document than the one the entry was opened for is asked again
-        if (error.code === "historyMismatch" && method === "sync") return true
+        if (mismatched && method === "sync") return true
         const message = error.message === error.code ? undefined : error.message
         const { requiredVersion, maxEntryBytes, history } = error
         this.send({
@@ -852,7 +963,7 @@ class Binding {
     private readonly store: StateSyncLogProtocolServerStore,
     private readonly docId: string,
     private readonly connection: StateSyncLogConnection,
-    private readonly incarnation: string | null
+    readonly incarnation: string | null
   ) {}
 
   /** The arguments come from the network: the connection is the one that checks them. */

@@ -241,6 +241,7 @@ export class StateSyncLogStore {
       this.blobsWillExpire()
       throw error
     }
+    this.ephemeral.end(docId)
     return new StateSyncLogStoreDoc(this, docId)
   }
 
@@ -577,6 +578,7 @@ export class StateSyncLogStoreDoc {
     }
     this.store.clearInDoubt(this.docId)
     this.store.notify(this.docId, { kind: "deleted", incarnation: deleted.incarnation })
+    this.store.ephemeral.end(this.docId)
   }
 
   /**
@@ -594,5 +596,6 @@ export class StateSyncLogStoreDoc {
       throw error
     }
     store.toldToRead(docId)
+    store.ephemeral.end(docId)
   }
 }

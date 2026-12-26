@@ -19,12 +19,12 @@ export type RpcMethod = Exclude<
 >
 
 /**
- * What the server pushes to a join of the ephemeral state. "disconnected" never travels, and
- * "replaced" travels as `unjoined`.
+ * What the server pushes to a join of the ephemeral state. "disconnected" and
+ * "ended" never travel, and "replaced" travels as `unjoined`.
  */
 export type WireEphemeralPush = Exclude<
   StateSyncLogEphemeralPush,
-  { kind: "disconnected" | "replaced" }
+  { kind: "disconnected" | "replaced" | "ended" }
 >
 
 /** Messages sent from client to server. */

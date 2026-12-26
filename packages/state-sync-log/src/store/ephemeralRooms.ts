@@ -108,6 +108,18 @@ export class EphemeralRooms {
     else this.pushToOthers(room, session, { kind: "left", sessionId, lost })
   }
 
+  /** The document under the id is another one, or none: whoever joined is told, and is out. */
+  end(docId: string): void {
+    const room = this.rooms.get(docId)
+    if (room === undefined) return
+    this.rooms.delete(docId)
+    for (const session of room.values()) {
+      session.gone = true
+      session.join.queue = null
+      this.give(session.join, { kind: "ended" })
+    }
+  }
+
   private pushToOthers(room: Room, from: Session, push: StateSyncLogEphemeralPush): void {
     for (const session of Array.from(room.values())) {
       // one that left during the push is pushed nothing; one replaced, its new join

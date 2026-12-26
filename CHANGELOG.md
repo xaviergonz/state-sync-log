@@ -9,6 +9,7 @@
 - Added edits with `update` and `draft`, and helpers for lists by key, sets, sorting, counters and long texts.
 - Added offline work that survives a reload, with local persistence in IndexedDB (`state-sync-log/indexeddb`) and SQLite (`state-sync-log/sqlite`).
 - Added a WebSocket transport that reconnects (`state-sync-log/websocket`), and its protocol for any other channel (`state-sync-log/protocol`).
+- Added `recheckAccess(docId?)` to the server of a socket or channel: asks `access` again when the rights of a user change, without closing the socket.
 - Added versions and migrations of the state (`version`, `migrations`).
 - Added undo and redo (`state-sync-log/undo`), and ephemeral state such as cursors (`state-sync-log/ephemeral`).
 - Added the packages `mobx-state-sync-log`, `mobx-keystone-state-sync-log` and `react-state-sync-log`.

@@ -1139,13 +1139,34 @@ pushed, a call is refused for its history, a push or an answer is of another inc
 lets that decision go, and the next call asks `access` again: a `sync` is asked again through
 the new one, a write or a `getBlobs` is answered "historyMismatch". A client subscribed to the
 id is subscribed again through that next call (any call for the id), and is sent a "behind" so
-that it makes it
-(not after a deletion it was pushed, nor for an id with no document, which a client answering
-"behind" with a `sync` would read in a loop). A refusal of `access` is not kept: the next call
-asks again. Nor is a decision kept once the channel is not subscribed to the id, has no call for it
-unanswered and has no session joined to its ephemeral state: the next call asks again. So rights given for a
-document never serve the one created again under its id. Rights taken away from a document
-that stays are not seen this way: the server closes the channels of that user.
+that it makes it (not after a deletion it was pushed, nor for an id with no document, which a
+client answering "behind" with a `sync` would read in a loop). A refusal of `access` is not
+kept: the next call asks again. Nor is a decision kept once the channel is not subscribed to the
+id, has no call for it unanswered and has no session joined to its ephemeral state: the next
+call asks again. So rights given for a document never serve the one created again under its id.
+
+A change of the rights to a document that stays is not seen this way: the application says it
+(`recheckAccess`, on the protocol server of each channel of that user). The decision is let go
+of at once, and `access` asked again:
+
+- The client, if subscribed, is sent a "behind".
+- A call that had not reached the store, and a `sync` or a `getBlobs` that had not been answered,
+  are asked again with the new rights, without waiting for what `access` was asked before. A
+  `getBlobs` whose document stopped being under the id while it was read is answered
+  "historyMismatch". A write already in the store finishes.
+- The sessions joined to its ephemeral state are paused, not taken out: nothing goes through them
+  until `access` answers, and the others go on seeing them. If it fails, those of a client that
+  is subscribed wait for it to read again, and the others leave as lost until the next ping. Once
+  it answers they join again, which brings the whole list, or leave if it refuses or the
+  document is of another incarnation.
+
+When a document is deleted, restored or created, the store takes every session out of its
+ephemeral state and pushes each one "ended", so none passes to another document under the id. The
+protocol server then asks `access` again, also if it was being asked: what it was going to answer
+may be for the document that ended. The sessions of a client that is subscribed wait for it to
+read and know; the others join again at the next ping, if `access` allows it. A session that joins
+for the first time was in no document that could tell it, so the server reads the incarnation
+again before it joins.
 
 **Restoring one document** is done as section 1 says ("The incarnation"). Its clients stop as
 above, at the `sync` that `resetIncarnation` asks them for. A commit that was uploading for the
@@ -1849,7 +1870,7 @@ client of a document; the rest can differ per client or per deployment.
 | Commit turn delay | 5 to 30 seconds, random | Client policy | How long clients other than the author of the entry at `through` wait before proposing. Shorter commits sooner when that author has left; longer avoids more duplicate uploads. |
 | Push queue cap | 1 MB per connection | Channel config | Bounds store memory per slow client; lower sends slow clients to `sync` sooner. |
 | Entries per `append`, and per answer to a `sync` | 1000; an answer also stops at 4 MB | Store limit, fixed | Bounds the work of one call. No client of the library comes near. |
-| Blobs per `putBlobs`, and per answer to a `getBlobs` | 256, and 256 KiB. A `putBlobs` over either is refused, except that a single larger blob goes alone; an answer to a `getBlobs` stops after the blob that reaches 256 KiB, and the client asks for the rest | Store limit, fixed | A client that loads asks for every chunk of the head, 256 in a call and two calls at a time. Each call is small enough to arrive within the time a call may take on a slow link. |
+| Blobs per `putBlobs`, and per answer to a `getBlobs` | 256, and 256 KiB. A `putBlobs` over either is refused, except that a single larger blob goes alone; an answer to a `getBlobs` stops after the blob that reaches 256 KiB, and the client asks for the rest | Store limit, fixed | A client that loads asks for every chunk of the head, 256 in a call and four calls at a time. The four together, 1 MiB, arrive within the time a call may take (30 s) on a link of some 35 KB/s or more. |
 | Entries kept during a read | 4 MiB | Client limit, fixed | Bounds the memory of a client that reads while others write; over it, the log is read once more. |
 | Sessions asked about in one `sync`, keys in one `touchBlobs` | 1000, 1000 | Store limit, fixed | Bounds the work of one call; a client with more asks again. |
 | Max blob size | 8 MiB, or 2 × the max entry size if larger | Store limit, fixed | Bounds what one upload makes the store hold. |

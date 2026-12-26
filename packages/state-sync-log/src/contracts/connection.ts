@@ -352,6 +352,8 @@ export type StateSyncLogEphemeralPush =
   | { kind: "disconnected" }
   /** Another join with the same `sessionId` replaced this one: its last push. */
   | { kind: "replaced" }
+  /** The document ended, or was restored, and everybody is out: its last push. */
+  | { kind: "ended" }
 
 /** A session in the ephemeral state of a document, as `joinEphemeral` gives it. */
 export type StateSyncLogEphemeralMembership = {
@@ -479,6 +481,10 @@ export interface StateSyncLogConnection {
    * `sessionId` replaces the earlier join, which is pushed "replaced" and whose `show` and `leave`
    * are then ignored, and keeps its values: "all" includes those of `sessionId` too. A session id
    * is of one client: two that join with the same one take it from each other without end.
+   *
+   * When the document is deleted, restored or created, every session is out of it: each one is
+   * pushed "ended", and what was joined is ignored from then on. A connection to a
+   * `StateSyncLogProtocolServer` does not push it: the server joins the sessions again.
    *
    * A session is never pushed what it shows itself, and a value over the limits the store
    * announces in `sync` is ignored. A connection with no support for it returns functions that

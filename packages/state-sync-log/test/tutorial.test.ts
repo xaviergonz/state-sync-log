@@ -66,6 +66,16 @@ const validate = (board: Board) => {
 
 const task = (id: string, status: Task["status"] = "todo"): Task => ({ id, title: id, status })
 
+const channelOf = (port: MessagePort): StateSyncLogMessageChannel => ({
+  send: (message) => port.postMessage(message),
+  onMessage(listener) {
+    const handler = (event: MessageEvent) => listener(event.data as Uint8Array)
+    port.addEventListener("message", handler)
+    port.start()
+    return () => port.removeEventListener("message", handler)
+  },
+})
+
 async function setup(initialState: Board = emptyBoard) {
   const store = new StateSyncLogStore()
   const storeDoc = await store.createDoc<Board>({ initialState })
@@ -1056,6 +1066,45 @@ describe("docs/07 the server", () => {
     await writer.commit()
     await vi.waitFor(() => expect(reader.getState().tags).toEqual(["x"]))
   })
+
+  it("asks access again when the rights of a user change", async () => {
+    const { store, storeDoc, open } = await setup()
+    const { docId } = storeDoc
+    const roles = new Map([["ana", "editor"]])
+    const serversOf = new Map<string, Set<StateSyncLogProtocolServer>>()
+
+    const { port1, port2 } = new MessageChannel()
+    const server = new StateSyncLogProtocolServer({
+      channel: channelOf(port1),
+      store,
+      access: async () => {
+        const role = roles.get("ana")
+        if (role === undefined) throw new StateSyncLogError("unauthorized")
+        return { readOnly: role !== "editor" }
+      },
+    })
+    serversOf.set("ana", new Set([server]))
+    const changeRole = (userId: string, role: string | undefined) => {
+      if (role === undefined) roles.delete(userId)
+      else roles.set(userId, role)
+      for (const server of serversOf.get(userId) ?? []) server.recheckAccess(docId)
+    }
+
+    const link = new StateSyncLogProtocolClient({ channel: channelOf(port2) })
+    const doc = await open(link.createConnection(docId))
+    expect(doc.getStatus().readOnly).toBe(false)
+    changeRole("ana", "reader")
+    await vi.waitFor(() => expect(doc.getStatus().readOnly).toBe(true))
+    changeRole("ana", "editor")
+    await vi.waitFor(() => expect(doc.getStatus().readOnly).toBe(false))
+    changeRole("ana", undefined)
+    await vi.waitFor(() => expect(doc.getStatus().stopped).not.toBeNull())
+
+    doc.dispose()
+    server.dispose()
+    port1.close()
+    port2.close()
+  })
 })
 
 describe("docs/11 your own transport", () => {
@@ -1066,16 +1115,6 @@ describe("docs/11 your own transport", () => {
 
     // two ends joined in memory; a MessagePort pair or a WebRTC data channel look the same
     const { port1, port2 } = new MessageChannel()
-    const channelOf = (port: MessagePort): StateSyncLogMessageChannel => ({
-      send: (message) => port.postMessage(message),
-      onMessage(listener) {
-        const handler = (event: MessageEvent) => listener(event.data as Uint8Array)
-        port.addEventListener("message", handler)
-        port.start()
-        return () => port.removeEventListener("message", handler)
-      },
-    })
-
     const channelServer = new StateSyncLogProtocolServer({
       channel: channelOf(port1),
       store,

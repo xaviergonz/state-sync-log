@@ -476,6 +476,12 @@ class DocEphemeral {
       case "disconnected":
         this.doubt(() => true, false)
         break
+      case "ended":
+        // only without a protocol server. The document may be the same one still (a deletion
+        // told late): it joins again, and leaves when it knows that it ended
+        this.membership = null
+        this.join()
+        break
     }
   }
 

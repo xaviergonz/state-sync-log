@@ -271,13 +271,69 @@ again, restored on its own, or created where there was none), the next call for 
 What `access` allows is kept for as long as the socket uses that document: while it is
 subscribed to it (a loaded document is, from before its first call), has sessions of its
 ephemeral state joined, or has calls for it in course. A socket that only makes calls for a
-document, with none of those, has `access` asked again at its next call. Rights taken away
-from a user for a document that stays (the same document, under the same id) do not reach a
-socket that already has it open: close the sockets of that user, and the next socket asks
-`access` again.
+document, with none of those, has `access` asked again at its next call. When the rights of a
+user change, [say so](#when-the-rights-of-a-user-change).
 
 `access` may be `async` (to look the user's rights up in a database). One socket carries all
 the documents of a client. More in [The WebSocket transport](./08-websocket.md).
+
+### When the rights of a user change
+
+#### `server.recheckAccess(docId?: string): void`
+
+Asks `access` again for a document that socket has open, or for all of them without `docId`.
+`server` is the `StateSyncLogWebSocketServer` of the socket. Keep the ones of each user, and call
+it once the new rights are saved:
+
+```ts
+const serversOf = new Map<string, Set<StateSyncLogWebSocketServer>>() // by user id
+
+webSocketServer.on("connection", (socket, request) => {
+  const user = userOf(request)
+  if (!user) {
+    refuseWebSocket(socket, "log in again")
+    return
+  }
+  const server = new StateSyncLogWebSocketServer({
+    socket,
+    store,
+    access: async (docId) => {
+      const role = await roleOf(user.id, docId)
+      if (role === undefined) {
+        throw new StateSyncLogError("unauthorized")
+      }
+      return { readOnly: role !== "editor" }
+    },
+  })
+  const servers = serversOf.get(user.id) ?? new Set()
+  serversOf.set(user.id, servers.add(server))
+  socket.on("close", () => {
+    servers.delete(server)
+    if (servers.size === 0) {
+      serversOf.delete(user.id)
+    }
+  })
+})
+
+// no role: the user is taken out of the document
+async function changeRole(userId: string, docId: string, role: Role | undefined) {
+  await saveRole(userId, docId, role)
+  for (const server of serversOf.get(userId) ?? []) {
+    server.recheckAccess(docId)
+  }
+}
+```
+
+| `access` now | On the client |
+| --- | --- |
+| Allows writing | `getStatus().readOnly` becomes `false`, and it can edit |
+| Says `readOnly: true` | `readOnly` becomes `true`. Its edits the log does not have yet are discarded, after `beforeDiscardLocalChanges` |
+| Throws `"unauthorized"` | That document stops, and what it shows to the others (its cursor) goes at once. Its other documents go on |
+| Throws `"notFound"` | The same, but the document stops as if it had been deleted |
+| Takes long, or throws `"unavailable"` or something that is not a `StateSyncLogError` | Nothing of the document is sent or accepted until `access` answers, and the others go on seeing its cursor as it was. The client retries |
+
+A write that had already reached the store when `recheckAccess` was called finishes. With several
+processes, call it in each one that has sockets of that user.
 
 ### Several processes
 

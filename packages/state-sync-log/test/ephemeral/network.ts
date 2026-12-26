@@ -1,6 +1,7 @@
 import { vi } from "vitest"
 import { ephemeralState } from "../../src/ephemeral"
 import {
+  type StateSyncLogConnection,
   StateSyncLogDoc,
   type StateSyncLogEphemeralValue,
   StateSyncLogMemoryStoreStorage,
@@ -12,7 +13,10 @@ import {
   type StateSyncLogProtocolClientOptions,
   StateSyncLogProtocolServer,
 } from "../../src/protocol"
-import type { StateSyncLogProtocolServerStore } from "../../src/protocol/server"
+import type {
+  StateSyncLogProtocolServerOptions,
+  StateSyncLogProtocolServerStore,
+} from "../../src/protocol/server"
 import { type ClientWireMessage, decodeMessage } from "../../src/protocol/wire"
 import { wrappedStore } from "../utils"
 
@@ -39,11 +43,13 @@ export type Network = Awaited<ReturnType<typeof createNetwork>>
 export type NetworkOptions = {
   /** What the protocol servers are given instead of the store: made once for each store. */
   serverStore?: (store: StateSyncLogStore) => StateSyncLogProtocolServerStore
+  /** The `access` of the protocol servers. */
+  access?: StateSyncLogProtocolServerOptions["access"]
 }
 
 export async function createNetwork(
   options: StateSyncLogStoreOptions = {},
-  { serverStore = (store) => store }: NetworkOptions = {}
+  { serverStore = (store) => store, access }: NetworkOptions = {}
 ) {
   const storeOptions = { storage: new StateSyncLogMemoryStoreStorage(), ...options }
   let store = new StateSyncLogStore(storeOptions)
@@ -105,6 +111,7 @@ export async function createNetwork(
           },
         },
         store: served,
+        access,
       })
       socket = opened
       client.notifyOpen()
@@ -269,19 +276,24 @@ export async function sessionsInStore(store: StateSyncLogStore, docId: string): 
   return (await storeValues(store, docId)).map(({ sessionId }) => sessionId)
 }
 
-/** The store, but its first join of a session throws, as when the store is busy. */
-export function failingFirstJoin(store: StateSyncLogStore): StateSyncLogProtocolServerStore {
-  let failNext = true
-  return wrappedStore(store, (connection) => ({
+/** Makes the joins of a session throw while `fails` says so, as when the store is busy. */
+export function failingJoins(fails: () => boolean) {
+  return (connection: StateSyncLogConnection): StateSyncLogConnection => ({
     ...connection,
     joinEphemeral: (sessionId, listener) => {
-      if (failNext) {
-        failNext = false
-        throw new Error("the store is busy")
-      }
+      if (fails()) throw new Error("the store is busy")
       return connection.joinEphemeral(sessionId, listener)
     },
-  }))
+  })
+}
+
+/** The store, but its first join of a session throws. */
+export function failingFirstJoin(store: StateSyncLogStore): StateSyncLogProtocolServerStore {
+  let joins = 0
+  return wrappedStore(
+    store,
+    failingJoins(() => joins++ === 0)
+  )
 }
 
 /** The values of the peers under a key, by session. */

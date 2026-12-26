@@ -59,7 +59,9 @@ describe("the chunks a load asks for", () => {
     expect(calls).toBeLessThan(asked / 8)
     // and yet neither a call nor the calls in course ask for more than a slow link can carry
     expect(most).toBeLessThanOrEqual(MAX_BLOB_BATCH)
-    expect(atOnce).toBeLessThanOrEqual(2)
+    // several at once, so that a large document does not wait for each answer in turn
+    expect(atOnce).toBeGreaterThan(2)
+    expect(atOnce).toBeLessThanOrEqual(4)
   })
 
   it("what an answer leaves out is asked for again", async () => {
