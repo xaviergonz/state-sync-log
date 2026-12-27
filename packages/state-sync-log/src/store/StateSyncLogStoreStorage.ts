@@ -42,6 +42,8 @@ export type StateSyncLogStorageSyncArgs = {
   expected?: string | null
   limit: number
   maxBytes: number
+  /** How many keys of permanent blobs to give at most, whichever they are. 0 for none. */
+  maxBlobKeys: number
   clients: string[]
 }
 
@@ -83,6 +85,8 @@ export type StateSyncLogStorageSyncResult = {
     /** What the document remembers of each session of `clients`, in their order. */
     receipts: (StateSyncLogReceipt | null)[]
     sweptIndex: number
+    /** Keys of permanent blobs of the document: `maxBlobKeys` of them, or all if it has fewer. */
+    blobKeys: StateSyncLogBlobKey[]
   } | null
 }
 

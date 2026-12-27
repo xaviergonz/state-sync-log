@@ -230,6 +230,12 @@ export type StateSyncLogSyncResult =
        */
       head?: StateSyncLogHead
       /**
+       * For a client that asked from "head": keys of the chunks of the head, so that it asks for
+       * them at once and not level by level. A hint: any may be left out, or be of no use, but
+       * `getBlobs` has to take them all.
+       */
+      headKeys?: StateSyncLogBlobKey[]
+      /**
        * A gapless run of entries from `entriesAfter + 1`: the index the client gave, or the
        * one the head covers through when the client asked from the head, was on another
        * history, or gave an index the head has since covered.

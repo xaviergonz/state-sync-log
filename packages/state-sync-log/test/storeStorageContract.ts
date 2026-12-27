@@ -74,6 +74,7 @@ export async function readLog(
     at: { incarnation: (await storage.getHead(docId))?.incarnation ?? "", headVersion: -1, after },
     limit,
     maxBytes,
+    maxBlobKeys: 0,
     clients: [],
   })
   if (log === null || log.head === null)
@@ -213,6 +214,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         at: null,
         limit: 10,
         maxBytes: ANY_BYTES,
+        maxBlobKeys: 0,
         clients: [writer.client],
       })
       const appending = storage.append("doc", writer)
@@ -440,6 +442,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           at: null,
           limit: 10,
           maxBytes: ANY_BYTES,
+          maxBlobKeys: 0,
           clients: [],
         })
         expect(answer.incarnation).toBe(INCARNATION)
@@ -483,6 +486,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
             at: { incarnation, headVersion: 2, after: 3 },
             limit: 10,
             maxBytes: ANY_BYTES,
+            maxBlobKeys: 0,
             clients: [],
           })
         // of this one, nothing is new
@@ -503,6 +507,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
             at: { incarnation, headVersion: 1, after: 0 },
             limit: 10,
             maxBytes: ANY_BYTES,
+            maxBlobKeys: 0,
             clients: [],
           })
         expect(await sync("another")).toMatchObject({ raised: false, requiredVersion: 1 })
@@ -521,6 +526,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
             at: null,
             limit: 10,
             maxBytes: ANY_BYTES,
+            maxBlobKeys: 0,
             clients: [],
             expected,
           })
@@ -541,6 +547,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
             at: null,
             limit: 10,
             maxBytes: ANY_BYTES,
+            maxBlobKeys: 0,
             clients: [],
             expected,
           })
@@ -813,6 +820,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           at: null,
           limit: 1,
           maxBytes: ANY_BYTES,
+          maxBlobKeys: 0,
           clients,
         })
         if (log === null) throw new Error("expected a log")
@@ -1090,6 +1098,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
         headVersion: number | null
         after?: number
         limit?: number
+        maxBlobKeys?: number
         incarnation?: string
       }
       const ask = (
@@ -1102,6 +1111,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           at: headVersion === null ? null : { incarnation, headVersion, after },
           limit: 10,
           maxBytes: ANY_BYTES,
+          maxBlobKeys: 0,
           clients: [],
           ...args,
         })
@@ -1130,6 +1140,28 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           entriesAfter: 3,
           indexes: [4, 5],
         })
+      })
+
+      it("gives keys of permanent blobs of the document, as many as it is asked for", async () => {
+        const storage = await setupDoc()
+        const keysOf = async (maxBlobKeys: number) =>
+          (await ask(storage, { headVersion: null, maxBlobKeys })).log!.blobKeys
+        await createDoc(storage, "other")
+        // the same key in another document, where it is not permanent
+        await putBlobs(storage, "other", [{ key: "a", bytes: bytes(1) }], 9000)
+        for (const key of ["a", "b", "loose"]) {
+          await putBlobs(storage, "doc", [{ key, bytes: bytes(1) }], 9000)
+        }
+        const keep = { ...commitArgs(1, 0), keep: ["a", "b"] }
+        expect((await storage.commit("doc", keep)).ok).toBe(true)
+        expect((await keysOf(10)).sort()).toEqual(["a", "b", ROOT])
+        expect(new Set(await keysOf(2)).size).toBe(2)
+        expect(await keysOf(0)).toEqual([])
+
+        // the ones a commit drops are not of the head, though they are there for a while
+        const drop = { ...commitArgs(2, 0), drop: ["a"], dropAt: 9000 }
+        expect((await storage.commit("doc", drop)).ok).toBe(true)
+        expect((await keysOf(10)).sort()).toEqual(["b", ROOT])
       })
 
       it("gives only the entries after the cursor to a client that has the head", async () => {
@@ -1196,6 +1228,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           at: { incarnation: INCARNATION, headVersion: 1, after: 0 },
           limit: 10,
           maxBytes: 20,
+          maxBlobKeys: 0,
           clients: [],
         })
         expect(log!.entries.map((entry) => entry.index)).toEqual([1, 2])
@@ -1529,6 +1562,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           at: null,
           limit: 10,
           maxBytes: ANY_BYTES,
+          maxBlobKeys: 0,
           clients: ["upgrader"],
         })
         expect(log).toMatchObject({ lastIndex: 2, receipts: [null] })
@@ -1542,6 +1576,7 @@ export function describeStoreStorage(name: string, create: () => Promise<StoreSt
           at: null,
           limit: 10,
           maxBytes: ANY_BYTES,
+          maxBlobKeys: 0,
           clients: [],
         })
         expect(opened).toMatchObject({ requiredVersion: 2, raised: true })

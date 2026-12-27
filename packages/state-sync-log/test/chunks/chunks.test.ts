@@ -156,7 +156,7 @@ describe("chunks", () => {
     const badUtf8 = new Uint8Array([0xff, 0xfe])
     let caught: unknown
     try {
-      chunkFromBytes(badUtf8)
+      assembleChunksSync("a", () => chunkFromBytes(badUtf8))
     } catch (error) {
       caught = error
     }

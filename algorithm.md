@@ -146,7 +146,9 @@ nothing of), and `sweptIndex` (below). The connection adds what the client may d
 it: whether it is read-only, and the largest entry the store takes. The run starts after the index the client has, or
 after what the head covers when the client asks from the head, was on another generation or
 another incarnation, or is behind what the head covers. Never a run with a hole, even when a commit lands during the
-call.
+call. A client that knows no history of the document (below, "The incarnation") is also told the
+keys of its permanent blobs, up to 4096 and to 256 KiB with the entries: those are the chunks of the
+head, and the store knows them without reading any.
 
 **`subscribe`.** Every push of entries and every `append` answer carries the current head
 version (a number), so a client that missed a head change notices on the next message and
@@ -1278,6 +1280,16 @@ It is one call either way: the client says where it is, and the store says what 
 from there. A run cut short (the client asks for 500 entries at a time; the store gives 1000 at most, and
 4 MB) is followed by another `sync` from its end.
 
+**The chunks are not discovered level by level.** A chunk names its children, so a client that
+followed only that would wait for one answer per level of the tree, whatever the size of the
+document. The keys that come with the `sync` are asked for from the start, together with the
+root. They are a hint and nothing rests on them: the client still goes from the root to every
+chunk it names, asks for the ones the hint left out, and checks the value against the root. A key
+of the hint that the root does not reach costs its download, which the read waits for, and nothing
+else, also when its blob is gone or is not a chunk. A client that knows its history gets no keys: it
+has a state, or it asks again after a read that failed, with the chunks that had come, and the root
+tells it which ones it lacks.
+
 A client's own transactions covered by a head it bootstrapped past leave the outbox as
 `{ kind: "unknown" }`, by their receipt ([section 4](#receipts)). Per-transaction outcomes
 are therefore a best-effort signal, available when the client replayed the entry itself, and
@@ -1896,6 +1908,7 @@ client of a document; the rest can differ per client or per deployment.
 | Push queue cap | 1 MB per connection | Channel config | Bounds store memory per slow client; lower sends slow clients to `sync` sooner. |
 | Entries per `append`, and per answer to a `sync` | 1000; an answer also stops at 4 MB | Store limit, fixed | Bounds the work of one call. No client of the library comes near the 1000. One that reads large entries reaches the 4 MB, and asks for the rest. |
 | Blobs per `putBlobs`, and per answer to a `getBlobs` | 256, and 256 KiB. A `putBlobs` over either is refused, except that a single larger blob goes alone; an answer to a `getBlobs` stops after the blob that reaches 256 KiB, and the client asks for the rest | Store limit, fixed | A client that loads asks for every chunk of the head, 256 in a call and four calls at a time. An answer goes in pieces of 16 KB and each of them gives time to the calls, so the size of the answers does not decide how slow a link may be. |
+| Keys of chunks in the `sync` of a client that knows no history | 4096, and fewer when the entries leave no room for them in 256 KiB | Store limit, fixed | About 140 KB of an answer, for some 2 MB of document or more, up to hundreds if its values are long: with them it is no longer than one of a `getBlobs`, unless its entries are. The chunks past it are found level by level, while the others come. |
 | Entries kept during a read | 4 MiB | Client limit, fixed | Bounds the memory of a client that reads while others write; over it, the log is read once more. |
 | Sessions asked about in one `sync`, keys in one `touchBlobs` | 1000, 1000 | Store limit, fixed | Bounds the work of one call; a client with more asks again. |
 | Max blob size | 8 MiB, or 2 × the max entry size if larger | Store limit, fixed | Bounds what one upload makes the store hold. |

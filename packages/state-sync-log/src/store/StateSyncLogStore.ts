@@ -523,6 +523,7 @@ export class StateSyncLogStoreDoc {
           at: { incarnation: head.incarnation, headVersion: head.headVersion, after },
           limit,
           maxBytes: MAX_READ_BYTES,
+          maxBlobKeys: 0,
           clients: [],
         })
         consistent = log !== null && log.head === null

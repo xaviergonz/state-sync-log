@@ -4,9 +4,11 @@ import {
   MAX_TOUCH_KEYS,
   type StateSyncLogBlobKey,
   type StateSyncLogConnection,
+  type StateSyncLogEntry,
   withoutDefaults,
 } from "../contracts/connection"
 import { StateSyncLogError } from "../contracts/error"
+import { utf8Encoder } from "../encoding/utf8"
 import type { StateSyncLogStore } from "./StateSyncLogStore"
 import type {
   StateSyncLogStorageAppendResult,
@@ -21,10 +23,28 @@ import {
   isSyncArgs,
   isTouchBlobsArgs,
   MAX_APPEND_ENTRIES,
+  MAX_HEAD_KEYS,
   MAX_READ_BYTES,
   MAX_READ_ENTRIES,
   MIN_MAX_BLOB_BYTES,
 } from "./storeValidation"
+
+/**
+ * The first of `keys` that do not make an answer with `entries` longer than one of `getBlobs`: the
+ * load waits for it before it asks for any chunk, and finds the rest from the root.
+ */
+function keysWithRoom(
+  keys: StateSyncLogBlobKey[],
+  entries: readonly StateSyncLogEntry[]
+): StateSyncLogBlobKey[] {
+  let room = MAX_BLOB_BATCH_BYTES - entries.reduce((sum, entry) => sum + entry.bytes.length, 0)
+  // as they travel, with a comma: a key may be any text, and not a hash as the ones of this library
+  const end = keys.findIndex((key) => {
+    room -= utf8Encoder.encode(JSON.stringify(key)).length + 1
+    return room < 0
+  })
+  return end < 0 ? keys : keys.slice(0, end)
+}
 
 /** How many blobs are read from storage in parallel per batch. */
 const BLOB_READS_AT_ONCE = 32
@@ -84,6 +104,7 @@ export function createStoreConnection(
           expected: args.expected,
           limit: Math.min(args.limit, MAX_READ_ENTRIES),
           maxBytes: MAX_READ_BYTES,
+          maxBlobKeys: args.at === "head" ? MAX_HEAD_KEYS : 0,
           clients: args.clients,
         })
       } catch (error) {
@@ -112,6 +133,7 @@ export function createStoreConnection(
         }
       }
       const head = log.head
+      const headKeys = keysWithRoom(log.blobKeys, log.entries)
       return {
         kind: "ok",
         generation,
@@ -130,6 +152,7 @@ export function createStoreConnection(
                 through: head.through,
               },
             }),
+        ...(headKeys.length > 0 ? { headKeys } : null),
         entriesAfter: log.entriesAfter,
         entries: log.entries,
         receipts: log.receipts,

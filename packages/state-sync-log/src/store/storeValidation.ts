@@ -23,6 +23,11 @@ export const MAX_APPEND_ENTRIES = 1000
 export const MAX_READ_ENTRIES = 1000
 /** And these bytes of entries, with one entry at least: the rest is for the next `sync`. */
 export const MAX_READ_BYTES = 4 * 1024 * 1024
+/**
+ * The keys of chunks in the answer to one `sync`, for a client that knows no history. Fewer when
+ * the entries leave no room for them. The client finds the rest from the root.
+ */
+export const MAX_HEAD_KEYS = 4096
 /** The length of the key of a blob. The keys of the document are hashes of 32 characters. */
 const MAX_KEY_LENGTH = 256
 /**

@@ -1014,12 +1014,13 @@ export class StateSyncLogDoc<State extends object> {
   private downloadHead(
     reading: Reading,
     root: string,
-    then: (state: StateSyncLogJSONValue) => void
+    then: (state: StateSyncLogJSONValue) => void,
+    hint?: readonly string[]
   ): void {
     const wanted = () => this.running?.sync === reading
     const local = this.hasState ? indexLocalChunks(this.canon.held) : undefined
     this.chunks.download(
-      () => (wanted() ? { root, local, kept: reading.fetched } : null),
+      () => (wanted() ? { root, local, kept: reading.fetched, hint } : null),
       () => !wanted(),
       (outcome) =>
         this.inRead(reading, () => {
@@ -1231,7 +1232,7 @@ export class StateSyncLogDoc<State extends object> {
       if (this.running?.sync !== reading) return
     }
     reading.fromHead = true
-    this.downloadHead(reading, info.root, (state) => {
+    const start = (state: StateSyncLogJSONValue): void => {
       this.startFrom(info, state, said)
       if (this.running?.sync !== reading) return
       if (answer.entriesAfter === info.through) {
@@ -1239,7 +1240,8 @@ export class StateSyncLogDoc<State extends object> {
       } else {
         this.askSync(reading)
       }
-    })
+    }
+    this.downloadHead(reading, info.root, start, answer.headKeys)
   }
 
   private takeEntries(reading: Reading, answer: SyncOk): void {

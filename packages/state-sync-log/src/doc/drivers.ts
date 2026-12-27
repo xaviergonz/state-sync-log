@@ -116,6 +116,7 @@ export class ChunksDriver {
       root: string
       local?: ReturnType<typeof indexLocalChunks>
       kept?: Map<string, unknown>
+      hint?: readonly string[]
     } | null,
     stop: () => boolean,
     done: (outcome: Outcome<StateSyncLogJSONValue>) => void
@@ -125,7 +126,7 @@ export class ChunksDriver {
       stop() ? Promise.reject(new StateSyncLogError("stopped")) : this.fetch(keys)
     this.inputs.call(
       make,
-      ({ root, local, kept }) => assembleChunks(root, fetch, local, kept),
+      ({ root, local, kept, hint }) => assembleChunks(root, fetch, local, kept, hint),
       done
     )
   }

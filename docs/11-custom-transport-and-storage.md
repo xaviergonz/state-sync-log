@@ -346,6 +346,10 @@ type StateSyncLogSyncResult =
       lastIndex: number // a client that has that entry is up to date
       // when it is not the one the client is based on
       head?: StateSyncLogHead
+      // for a client that asked from "head": keys of the chunks of the head, so that it asks for
+      // them at once and not level by level. A hint: any may be left out, or be of no use, but
+      // `getBlobs` has to take them all
+      headKeys?: StateSyncLogBlobKey[]
       // a gapless run from entriesAfter + 1
       entriesAfter: number
       entries: StateSyncLogEntry[]
@@ -704,8 +708,9 @@ interface StateSyncLogStoreStorage {
    * head covers through otherwise. `head` is there unless it is the one the client has: when
    * `at` does not count, its version is not `at.headVersion`, or the run is not from
    * `at.after`. `receipts` has what the document remembers of each session of `clients` (null
-   * for one it does not), and `sweptIndex` is the one of the document. `incarnation` is the
-   * one of the document, read in the same step.
+   * for one it does not), and `sweptIndex` is the one of the document. `blobKeys` are keys of
+   * permanent blobs of the document, whichever they are: as many as `args.maxBlobKeys`, or all
+   * of them if it has fewer. `incarnation` is the one of the document, read in the same step.
    *
    * `at` of another incarnation raises nothing. With `expected`, the sync is for that
    * incarnation (null: for no document): under another one it fails with "historyMismatch",
@@ -784,6 +789,7 @@ type StateSyncLogStorageSyncArgs = {
   expected?: string | null
   limit: number
   maxBytes: number
+  maxBlobKeys: number // how many keys of permanent blobs to give at most. 0: none
   clients: string[]
 }
 
@@ -798,6 +804,7 @@ type StateSyncLogStorageSyncResult = {
     entries: StateSyncLogEntry[]
     receipts: (StateSyncLogReceipt | null)[]
     sweptIndex: number
+    blobKeys: StateSyncLogBlobKey[]
   } | null
 }
 

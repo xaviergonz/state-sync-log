@@ -186,12 +186,13 @@ function assembleFrom(rootKey: string, find: (key: string) => Found): StateSyncL
   return value
 }
 
-/** Tells `want` of every chunk the parsed text of a chunk refers to. */
-function refsIn(raw: unknown, want: (key: unknown) => void): void {
+/** Tells `want` of every chunk the parsed text of a chunk refers to. Throws if one is no key. */
+function refsIn(raw: unknown, want: (key: string) => void): void {
   if (raw === null || typeof raw !== "object") return
   if (!Array.isArray(raw)) {
     for (const key of Object.keys(raw)) refsIn((raw as Record<string, unknown>)[key], want)
   } else if (raw[0] === TAG_REF) {
+    if (typeof raw[1] !== "string") throw corrupt()
     want(raw[1])
   } else {
     for (let i = 1; i < raw.length; i++) refsIn(raw[i], want)
@@ -199,7 +200,7 @@ function refsIn(raw: unknown, want: (key: unknown) => void): void {
 }
 
 /** Takes out of `kept` the chunks that name one of `keys`. */
-function dropNaming(kept: Map<string, unknown>, keys: ReadonlySet<unknown>): void {
+function dropNaming(kept: Map<string, unknown>, keys: ReadonlySet<string>): void {
   for (const [parent, raw] of kept) {
     refsIn(raw, (named) => {
       if (keys.has(named)) kept.delete(parent)
@@ -220,15 +221,18 @@ const DOWNLOADS_AT_ONCE = 4
  * comes once the call failed. What may be wrong is taken out of it: the chunks that name one that
  * is missing, and all of them when the value built is not the one its key names, since nothing
  * says then which chunk is wrong.
+ * `hint` are keys likely to be under the root, asked for from the start: one that is wrong, or
+ * whose chunk is, costs only its download.
  * Fails with "unavailable" if a chunk is missing or the result does not hash to its key.
  */
 export async function assembleChunks(
   rootKey: string,
   fetchChunks: FetchChunks,
   local?: LocalChunks,
-  kept?: Map<string, unknown>
+  kept?: Map<string, unknown>,
+  hint: readonly string[] = []
 ): Promise<StateSyncLogJSONValue> {
-  const find = await fetchAll(rootKey, fetchChunks, local, kept)
+  const find = await fetchAll(rootKey, fetchChunks, local, kept, hint)
   try {
     return assembleFrom(rootKey, find)
   } catch (error) {
@@ -246,23 +250,39 @@ export async function fetchChunks(rootKey: string, fetchChunks: FetchChunks): Pr
   await fetchAll(rootKey, fetchChunks)
 }
 
+/**
+ * Keeps a chunk of the hint that the root has not reached. One that is missing or malformed is as
+ * if it had not come.
+ */
+function keepIfGood(kept: Map<string, unknown>, key: string, text: string | null): void {
+  try {
+    const raw = parseChunk(key, text)
+    refsIn(raw, () => {})
+    kept.set(key, raw)
+  } catch {
+    // asked for again if the root reaches it, and it fails then
+  }
+}
+
 /** Fetches the chunks under `rootKey` that `local` does not hold. Gives where to find each. */
 function fetchAll(
   rootKey: string,
   fetchChunks: FetchChunks,
   local?: LocalChunks,
-  kept?: Map<string, unknown>
+  kept: Map<string, unknown> = new Map(),
+  hint: readonly string[] = []
 ): Promise<(key: string) => Found> {
-  /** The parsed text of each chunk fetched. A key is in it from the moment it is asked for. */
+  /** The parsed text of each chunk the root reaches: undefined until it comes. */
   const fetched = new Map<string, unknown>()
   const queue: string[] = []
-  const want = (key: unknown) => {
-    if (typeof key !== "string") throw corrupt()
+  /** Asked for because of the hint, and not here yet: nothing says that the root reaches them. */
+  const hinted = new Set<string>()
+  const want = (key: string) => {
     if (local?.has(key) || fetched.has(key)) return
-    const had = kept?.get(key)
+    const had = kept.get(key)
     fetched.set(key, had)
     if (had !== undefined) refsIn(had, want)
-    else queue.push(key)
+    else if (!hinted.has(key)) queue.push(key)
   }
   const find = (key: string): Found => {
     const held = local?.get(key)
@@ -292,17 +312,27 @@ function fetchAll(
             if (!Array.isArray(texts) || texts.length === 0 || texts.length > keys.length) {
               throw corrupt()
             }
-            const missing = keys.filter((_, i) => texts[i] === null)
+            const missing: string[] = []
             texts.forEach((text, i) => {
-              if (text === null) return
-              const raw = parseChunk(keys[i], text)
-              fetched.set(keys[i], raw)
+              const key = keys[i]
+              hinted.delete(key)
+              if (!fetched.has(key)) {
+                // of the hint, and it may turn out that the root reaches it
+                keepIfGood(kept, key, text)
+                return
+              }
+              if (text === null) {
+                missing.push(key)
+                return
+              }
+              const raw = parseChunk(key, text)
+              fetched.set(key, raw)
               refsIn(raw, want)
-              kept?.set(keys[i], raw)
+              kept.set(key, raw)
             })
             if (missing.length > 0) {
               // those that name it may be wrong: they are asked for again too
-              if (kept) dropNaming(kept, new Set(missing))
+              dropNaming(kept, new Set(missing))
               throw new ChunkMissingError(missing[0])
             }
             // what the answer left out is asked for again
@@ -318,6 +348,11 @@ function fetchAll(
     }
     try {
       want(rootKey)
+      for (const key of hint) {
+        if (local?.has(key) || fetched.has(key) || kept.has(key)) continue
+        hinted.add(key)
+        queue.push(key)
+      }
       pump()
     } catch (error) {
       fail(error)
@@ -335,12 +370,15 @@ export function assembleChunksSync(
 
 export const chunkToBytes = (text: string): Uint8Array => utf8Encoder.encode(text)
 
-/** Decodes chunk bytes as UTF-8. Returns null for missing blobs; throws corrupt on invalid UTF-8. */
+/**
+ * Decodes chunk bytes as UTF-8. Returns null for missing blobs, and "" for bytes that are not
+ * text: it does not parse, which only matters if the chunk is needed.
+ */
 export function chunkFromBytes(bytes: Uint8Array | null): string | null {
   if (bytes === null) return null
   try {
     return utf8Decoder.decode(bytes)
   } catch {
-    throw corrupt()
+    return ""
   }
 }

@@ -126,6 +126,9 @@ const STATEMENTS = {
   insertBlob: `INSERT INTO state_sync_blobs (doc_id, key, bytes) VALUES (?, ?, ?)
     ON CONFLICT (doc_id, key) DO NOTHING`,
   selectBlob: "SELECT bytes FROM state_sync_blobs WHERE doc_id = ? AND key = ?",
+  /** Not with EXCEPT: an older SQLite reads every key of the document for it, whatever the limit. */
+  selectPermanentKeys: `SELECT key FROM state_sync_blobs AS b WHERE doc_id = ? AND NOT EXISTS
+    (SELECT 1 FROM state_sync_blob_expiries WHERE doc_id = b.doc_id AND key = b.key) LIMIT ?`,
   blobExists: "SELECT 1 FROM state_sync_blobs WHERE doc_id = ? AND key = ?",
   blobExpires: "SELECT 1 FROM state_sync_blob_expiries WHERE doc_id = ? AND key = ?",
   /** Of a new blob. */
@@ -239,11 +242,14 @@ export class StateSyncLogSqliteStoreStorage implements StateSyncLogStoreStorage 
       const entries = entriesFrom(s, docId, entriesAfter, args.limit, args.maxBytes)
       const receipts = args.clients.map((client) => writerOf(s, docId, client) ?? null)
       const sweptIndex = doc.swept_index
+      const { maxBlobKeys } = args
+      const rows = maxBlobKeys > 0 ? s.selectPermanentKeys.all(docId, maxBlobKeys) : []
+      const blobKeys = (rows as { key: string }[]).map((row) => row.key)
       return {
         incarnation,
         requiredVersion,
         raised,
-        log: { lastIndex, head, entriesAfter, entries, receipts, sweptIndex },
+        log: { lastIndex, head, entriesAfter, entries, receipts, sweptIndex, blobKeys },
       }
     }
     // Almost always nothing is written: avoid a write transaction unless requiredVersion rises

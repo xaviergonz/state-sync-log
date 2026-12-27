@@ -121,11 +121,16 @@ export class StateSyncLogMemoryStoreStorage implements StateSyncLogStoreStorage 
       return writer === undefined ? null : { seq: writer.seq, index: writer.index }
     })
     const { sweptIndex } = doc
+    const blobKeys: StateSyncLogBlobKey[] = []
+    for (const { key, expiresAt } of doc.blobs.values()) {
+      if (blobKeys.length >= args.maxBlobKeys) break
+      if (expiresAt === null) blobKeys.push(key)
+    }
     return {
       incarnation,
       requiredVersion,
       raised,
-      log: { lastIndex, head, entriesAfter, entries, receipts, sweptIndex },
+      log: { lastIndex, head, entriesAfter, entries, receipts, sweptIndex, blobKeys },
     }
   }
 

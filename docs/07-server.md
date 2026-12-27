@@ -704,12 +704,14 @@ pushes, and the ephemeral state, shared between them, which is not included
 
 The store and the server side of a channel also refuse what no client of this library sends, so
 that a client written to do harm cannot make the server hold or do an unbounded amount of work.
-They are not options:
+They are not options. The limits of an answer only cut it short, and a large document or a long log
+reaches them:
 
 | Limit | Value | When it is passed |
 | --- | --- | --- |
 | Entries in one `append` | 1000 | `"tooLarge"` |
 | Entries in the answer to one `sync` | 1000, and 4 MiB (one entry at least) | The answer stops there; the client asks for the rest |
+| Keys of chunks in the answer to one `sync` | 4096, and 256 KiB with the entries | The answer stops there; the client finds the rest from the root |
 | Blobs in the answer to one `getBlobs` | 256, and 256 KiB (one blob at least) | The answer stops there; the client asks for the rest |
 | Length of the key of a blob | 256 characters | `"invalidValue"` |
 | Size of one blob | 8 MiB, or 2 × `maxEntryBytes` if that is more | `"tooLarge"` |
