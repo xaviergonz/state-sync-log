@@ -225,11 +225,12 @@ describe("StateSyncLogWebSocketClient", () => {
 
     accept()
     expect((await head)?.headVersion).toBe(1)
-    expect(pushes).toEqual([{ kind: "behind" }])
+    // the read went after the subscribe: it missed nothing
+    expect(pushes).toEqual([])
 
     await storeDoc.createConnection().append(await appendArgs(storeDoc, [bytes(1)]))
     await flush()
-    expect(pushes.map((push) => push.kind)).toEqual(["behind", "entries"])
+    expect(pushes.map((push) => push.kind)).toEqual(["entries"])
   })
 
   it("fails the calls made before the first attempt ends if it fails", async () => {

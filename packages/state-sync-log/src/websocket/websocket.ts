@@ -56,9 +56,16 @@ export type StateSyncLogWebSocketClientOptions = {
    * next one, or false to give up until `reconnect` is called.
    */
   retry?: StateSyncLogRetry
-  /** A call to the server with no answer after this long fails with "unavailable". Default 30_000. */
+  /**
+   * A call to the server with no answer after this long fails with "unavailable". While something
+   * arrives the time starts again, until the server has had the call for this long. It also starts
+   * again when the first socket opens, for a call made before. Default 30_000.
+   */
   callTimeoutMs?: number
-  /** How long the server may be silent before ping/close. Default 20_000; 0 for no heartbeat. */
+  /**
+   * How long the server may be silent before ping/close. Default 20_000; 0 for no heartbeat, and
+   * then only the answer to another call gives more time to a call.
+   */
   heartbeatMs?: number
   /** A message longer than this is sent in pieces. Default 16_384. */
   maxMessageBytes?: number

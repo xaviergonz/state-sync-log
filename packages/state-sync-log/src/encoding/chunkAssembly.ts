@@ -208,8 +208,8 @@ function dropNaming(kept: Map<string, unknown>, keys: ReadonlySet<unknown>): voi
 }
 
 /**
- * How many calls for chunks are in course at a time. Few: they share the link, and the answers of
- * all, of `MAX_BLOB_BATCH_BYTES` each, have to arrive within the time a call may take.
+ * How many calls for chunks are in course at a time. Few: they share the link, so the answers
+ * of more would only wait for each other.
  */
 const DOWNLOADS_AT_ONCE = 4
 

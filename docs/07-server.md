@@ -140,7 +140,8 @@ server. Ten minutes later the store deletes them by itself.
 
 - An upload that takes longer than that is not lost: while the client puts the rest, it renews
   what it has already put (`touchBlobs`) every third of `blobGraceMs`. Keep `blobGraceMs` well
-  above what one call can take over the slowest link (`callTimeoutMs`).
+  above what one call of some 256 KiB can take over the slowest link, with the ones it waits
+  behind.
 - The timer is set only while something is going to expire: a store nobody writes to has none.
 - If the process ends before it fires, the next store over that storage deletes what was left,
   one grace period after it starts.

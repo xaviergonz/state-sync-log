@@ -324,6 +324,31 @@ stopped (a loaded document is not live), and subscribes again with the next `syn
 document and after a reconnection. The refusal is not a push: it does not wait in the queue of
 a slow subscriber and is not in the count above.
 
+A call not answered in time fails, and a slow link is not a reason to fail it: while something
+arrives, the answer may be behind it. So every message the client end receives, or piece of one that
+it is putting together, starts again the time of the calls that wait. A call whose answer was lost
+would then never expire while others are answered or pushes come, so a call stops getting time when
+the server has had it for a whole call timeout with no answer on its way. The client end knows it by
+the order of the link, and pings at every beat while a call waits. The first answer to a ping sent
+after the call says that the server has the call by then. The answer to one sent a call timeout
+later than that says that the server had that long to answer, since an answer sent before would have
+arrived before. A ping carries the time it was sent, which its answer returns: one that is lost does
+not shift the others. A ping sent only for the calls does not make a silence that follows it count
+as a dead link.
+
+An answer to a call starts again the time of the others by itself, also of the calls above, but not
+of the ones made a whole call timeout or more before the one it answers. With the heartbeat off that
+is the only thing that does.
+
+A call made before the link is up waits for it, and its time starts again when it is sent. When the
+link comes up the client end tells every document that it may be behind, except the ones whose
+`sync` was waiting: it goes after the subscribe, so they missed nothing, and a load does not read
+twice.
+
+A long message to the server gets no answer until its last piece arrives. Meanwhile the server end
+says that it is receiving, once per second at most, and that is what keeps the call, and the link,
+from being given up.
+
 **A storage failure is a doubt.** An `append`, a `commit`, a `delete`, a `resetIncarnation`, a
 `setRequiredVersion` or a `sync` that writes, that the storage fails with anything but a refusal,
 may have been done. The store answers
@@ -1869,8 +1894,8 @@ client of a document; the rest can differ per client or per deployment.
 | Max entry size | 1 MB | Store limit | Bounds what one append pushes to every subscriber. |
 | Commit turn delay | 5 to 30 seconds, random | Client policy | How long clients other than the author of the entry at `through` wait before proposing. Shorter commits sooner when that author has left; longer avoids more duplicate uploads. |
 | Push queue cap | 1 MB per connection | Channel config | Bounds store memory per slow client; lower sends slow clients to `sync` sooner. |
-| Entries per `append`, and per answer to a `sync` | 1000; an answer also stops at 4 MB | Store limit, fixed | Bounds the work of one call. No client of the library comes near. |
-| Blobs per `putBlobs`, and per answer to a `getBlobs` | 256, and 256 KiB. A `putBlobs` over either is refused, except that a single larger blob goes alone; an answer to a `getBlobs` stops after the blob that reaches 256 KiB, and the client asks for the rest | Store limit, fixed | A client that loads asks for every chunk of the head, 256 in a call and four calls at a time. The four together, 1 MiB, arrive within the time a call may take (30 s) on a link of some 35 KB/s or more. |
+| Entries per `append`, and per answer to a `sync` | 1000; an answer also stops at 4 MB | Store limit, fixed | Bounds the work of one call. No client of the library comes near the 1000. One that reads large entries reaches the 4 MB, and asks for the rest. |
+| Blobs per `putBlobs`, and per answer to a `getBlobs` | 256, and 256 KiB. A `putBlobs` over either is refused, except that a single larger blob goes alone; an answer to a `getBlobs` stops after the blob that reaches 256 KiB, and the client asks for the rest | Store limit, fixed | A client that loads asks for every chunk of the head, 256 in a call and four calls at a time. An answer goes in pieces of 16 KB and each of them gives time to the calls, so the size of the answers does not decide how slow a link may be. |
 | Entries kept during a read | 4 MiB | Client limit, fixed | Bounds the memory of a client that reads while others write; over it, the log is read once more. |
 | Sessions asked about in one `sync`, keys in one `touchBlobs` | 1000, 1000 | Store limit, fixed | Bounds the work of one call; a client with more asks again. |
 | Max blob size | 8 MiB, or 2 × the max entry size if larger | Store limit, fixed | Bounds what one upload makes the store hold. |
@@ -1879,7 +1904,7 @@ client of a document; the rest can differ per client or per deployment.
 | Client id length | 1 to 256 characters, well-formed UTF-16 | Store limit, fixed | A client id is a random id; anything longer is not one. |
 | Per channel: documents in use at a time, `docId` length, calls being answered, unsent answers | 1000; 1024 characters; 1000; 64 MiB or 64 × the push queue cap | Channel limit, fixed | Bounds what one connection can make the server hold. Over any of them but the length of the id a call fails as "unavailable", which is retried: there may be room later. An id that is too long fails as "tooLarge". A document with no room, or whose id is too long, has its subscription refused with the same code, which the client end is told (section 1, "Deliver or signal"). |
 | Incoming message | 128 MiB, joined from its pieces | Channel limit, fixed, per side | Bounds what one message makes a side hold; a longer one is dropped, and what waited for it times out or reads again. |
-| Heartbeat, call timeout | 20 seconds, 30 seconds | Channel config, client end | A silent link is pinged at every beat and replaced when the ping is not answered; a call not answered in time fails as "unavailable" and is retried. Shorter finds a dead link sooner; costs more pings. |
+| Heartbeat, call timeout | 20 seconds, 30 seconds | Channel config, client end | A silent link is pinged at every beat and replaced when the ping is not answered; a call not answered in time fails as "unavailable" and is retried. What arrives gives more time to the calls that wait (section 1, "Deliver or signal"). Shorter finds a dead link sooner; costs more pings, and a faster link to carry a piece of 16 KB within the shorter of the two. |
 | Message piece size | 16 KB | Channel config, per side | A longer message travels as pieces. Below what any WebSocket server takes unconfigured; higher sends fewer messages. |
 | Entries per append | 200, and 1 MB (one entry at least, whatever its size up to the max entry size) | Client, fixed | Offline work is sent in several calls instead of one message of any size. |
 | Retries | A head read 4 times; a commit refused for a missing chunk 2 more times; an explicit `commit()` 8 tries | Client, fixed | Bounds what a read or a commit does before it fails and the usual retry of the connection takes over. |
@@ -1949,6 +1974,18 @@ is an accepted limit, not a defect to report or to fix.
   before ([section 1](#1-the-store)). With the heartbeat off (`heartbeatMs: 0`), or on a
   connection that is not the bundled protocol and counts nothing, a reader stays on what it
   had until the next message for that document.
+- **A link under some 1 KB/s** does not carry a piece of 16 KB within a beat of the heartbeat, so it
+  is taken for a dead one ([section 1](#1-the-store)). A smaller `maxMessageBytes` lowers that.
+- **A call whose answer was lost takes some 70 to 90 s to fail**, and not 30, since the answers to
+  the pings give it time too ([section 1](#1-the-store)). More on a link whose round trip takes
+  seconds, and with a longer heartbeat: two or three beats and a call timeout, or one or two beats
+  and a call timeout when a beat is longer than that timeout.
+  If the server end cannot see how much is unsent and pushes more than the link carries, the answers
+  to the pings come ever later, and that call may never fail. Nor does it on a link that carries the
+  pushes and loses every ping, or every answer to one.
+- **Two documents of one id on one client, while it connects for the first time.** If the read of
+  one failed in the wait and the read of the other is waiting when the link comes up, the first is
+  not told that it may be behind, and reads when its retry is due (30 s at most).
 - **A storage failure that is not a refusal makes every subscriber read**, whether the
   operation was done or not ([section 1](#1-the-store)). An error the storage throws to say it
   is unavailable is taken as a doubt too.

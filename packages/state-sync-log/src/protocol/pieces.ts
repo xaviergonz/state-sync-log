@@ -43,6 +43,11 @@ export class MessageJoiner {
   /** A message longer than `maxBytes` is dropped, whatever its pieces. */
   constructor(private readonly maxBytes = MAX_INCOMING_MESSAGE_BYTES) {}
 
+  /** Whether part of a message arrived and the rest did not yet. */
+  get joining(): boolean {
+    return this.pieces !== null
+  }
+
   /** Drops any half-assembled message. */
   reset(): void {
     this.pieces = null

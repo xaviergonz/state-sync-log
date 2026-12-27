@@ -56,9 +56,10 @@ export const MAX_SYNC_CLIENTS = 1000
 export const MAX_BLOB_BATCH = 256
 
 /**
- * And the bytes they add up to. A single blob that is larger goes alone: it is never refused for
- * this. Far less than an answer of `sync`: a document that loads asks for all its chunks, and a
- * call has to be answered within the time a call may take.
+ * And the bytes they add up to. A `putBlobs` of more is refused, unless it is a single blob. An
+ * answer of `getBlobs` ends with the blob that reaches it, so it may be longer by a part of that
+ * blob. Far less than an answer of `sync`: a document that loads asks for all its chunks, and an
+ * answer that a disconnection cuts is asked for again whole.
  */
 export const MAX_BLOB_BATCH_BYTES = 256 * 1024
 

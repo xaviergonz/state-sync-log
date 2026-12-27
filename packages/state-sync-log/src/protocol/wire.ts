@@ -46,9 +46,10 @@ export type ClientWireMessage =
   /**
    * The client asks whether the channel still carries messages, and says which sessions it has
    * joined: `joins` is docId, sessionId, docId, sessionId... Without it (a ping decoded from a
-   * peer speaking a different protocol version) it says nothing of them.
+   * peer speaking a different protocol version) it says nothing of them. `at` is when it was sent,
+   * by a clock of the client's: the pong returns it.
    */
-  | { type: "ping"; joins?: readonly string[] }
+  | { type: "ping"; joins?: readonly string[]; at?: number }
   /** The session joins the ephemeral state of the document, until it leaves. */
   | { type: "join"; docId: string; sessionId: string }
   /** What the session shows under a key now, or nothing (null). */
@@ -85,11 +86,11 @@ export type ServerWireMessage =
       skipped: number
     }
   /**
-   * Answer to "ping", with how many pushes (and echoes) the server has sent on the channel (not
-   * when decoded from a peer speaking a different protocol version).
+   * Answer to "ping", with its `at` and how many pushes (and echoes) the server has sent on the
+   * channel (not when decoded from a peer speaking a different protocol version).
    */
   | { type: "pong" }
-  | { type: "pong"; pushCount: number }
+  | { type: "pong"; pushCount: number; at?: number }
   /**
    * The subscribe `attempt` of that document was not taken, and why: the pushes of the document
    * will not come. A subscribe that is taken is not answered. Not a push: it is not counted as
@@ -109,6 +110,8 @@ export type ServerWireMessage =
   | { type: "ephemeral"; docId: string; sessionId: string; push: WireEphemeralPush }
   /** A session of the client is not joined any more: the client joins it again if it has it. */
   | { type: "unjoined"; docId: string; sessionId: string }
+  /** A long message of the client is arriving: its pieces are not lost, nor is the link. */
+  | { type: "receiving" }
 
 export type SentWireMessage = ClientWireMessage | ServerWireMessage
 
@@ -127,7 +130,7 @@ export type WireMessage =
  * a side can always tell the other that it does not speak its protocol: the frame, and the first
  * elements of a request (`[REQUEST, id]`) and of an error (`[ERROR, id, code, message]`).
  */
-export const PROTOCOL = 21
+export const PROTOCOL = 22
 
 const REQUEST = 0
 const RESULT = 1
@@ -144,6 +147,7 @@ const SHOW = 11
 const LEAVE = 12
 const EPHEMERAL = 13
 const UNJOINED = 14
+const RECEIVING = 15
 
 // the kinds of an ephemeral push, in the place of their names
 const ALL = 0
@@ -206,9 +210,13 @@ export function encodeMessage(message: SentWireMessage): Uint8Array {
     case "unsubscribe":
       return encodeProtocolFrame([UNSUBSCRIBE, message.docId])
     case "ping":
-      return encodeProtocolFrame(message.joins === undefined ? [PING] : [PING, message.joins])
+      return encodeProtocolFrame(
+        message.joins === undefined ? [PING] : [PING, message.joins, message.at]
+      )
     case "pong":
-      return encodeProtocolFrame("pushCount" in message ? [PONG, message.pushCount] : [PONG])
+      return encodeProtocolFrame(
+        "pushCount" in message ? [PONG, message.pushCount, message.at] : [PONG]
+      )
     case "refused":
       return encodeProtocolFrame([
         REFUSED,
@@ -231,6 +239,8 @@ export function encodeMessage(message: SentWireMessage): Uint8Array {
       return encodeProtocolFrame([LEAVE, message.docId, message.sessionId, message.lost])
     case "unjoined":
       return encodeProtocolFrame([UNJOINED, message.docId, message.sessionId])
+    case "receiving":
+      return encodeProtocolFrame([RECEIVING])
     case "ephemeral":
       return encodeProtocolFrame([
         EPHEMERAL,
@@ -383,6 +393,8 @@ export function decodeMessage(frame: unknown): WireMessage | undefined {
       if (typeof docId !== "string" || typeof sessionId !== "string") return undefined
       return { type: "unjoined", docId, sessionId }
     }
+    case RECEIVING:
+      return { type: "receiving" }
     case PING: {
       // one of another protocol, or a list that is not one, says nothing of the sessions
       const joins = payload[1]
@@ -391,13 +403,19 @@ export function decodeMessage(frame: unknown): WireMessage | undefined {
         Array.isArray(joins) &&
         joins.length % 2 === 0 &&
         joins.every((part) => typeof part === "string")
-      return isList ? { type: "ping", joins } : { type: "ping" }
+      return isList
+        ? { type: "ping", at: typeof payload[2] === "number" ? payload[2] : undefined, joins }
+        : { type: "ping" }
     }
     case PONG:
       // one of another protocol says that the channel works, and nothing else
       if (opened.version !== PROTOCOL) return { type: "pong" }
       if (!isCount(payload[1])) return undefined
-      return { type: "pong", pushCount: payload[1] }
+      return {
+        type: "pong",
+        pushCount: payload[1],
+        at: typeof payload[2] === "number" ? payload[2] : undefined,
+      }
     default:
       return undefined
   }

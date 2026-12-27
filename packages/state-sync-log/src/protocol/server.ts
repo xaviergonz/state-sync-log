@@ -49,6 +49,9 @@ export type StateSyncLogDocAccess = {
   readOnly?: boolean
 }
 
+/** How often a client that sends a long message is told that it is arriving, at most. */
+const RECEIVING_MS = 1_000
+
 export type StateSyncLogProtocolServerOptions = {
   channel: StateSyncLogMessageChannel
   /**
@@ -196,6 +199,9 @@ export class StateSyncLogProtocolServer {
    */
   private silentChecks = 0
 
+  /** When `sayReceiving` last sent one, of `performance.now()`. */
+  private saidReceivingAt = Number.NEGATIVE_INFINITY
+
   constructor(options: StateSyncLogProtocolServerOptions) {
     this.channel = options.channel
     this.access = options.access
@@ -207,7 +213,10 @@ export class StateSyncLogProtocolServer {
       if (this.stopped) return
       this.silentChecks = -1
       const bytes = this.joiner.take(received)
-      if (bytes === undefined) return
+      if (bytes === undefined) {
+        if (this.joiner.joining) this.sayReceiving()
+        return
+      }
       const message = decodeMessage(bytes)
       switch (message?.type) {
         case "request": {
@@ -256,7 +265,7 @@ export class StateSyncLogProtocolServer {
           break
         }
         case "ping":
-          this.send({ type: "pong", pushCount: this.pushCount })
+          this.send({ type: "pong", pushCount: this.pushCount, at: message.at })
           if (message.joins !== undefined) this.reconcile(message.joins)
           break
         case "join":
@@ -337,6 +346,14 @@ export class StateSyncLogProtocolServer {
     if (this.wanted.has(docId)) this.forward(docId, { kind: "behind" })
     const reopen = this.wanted.has(docId) || this.isJoined(docId)
     if (reopen && this.noRoomFor(docId) === null) this.docOf(docId)
+  }
+
+  /** To a client that sends a long message, which hears nothing else until its answer. */
+  private sayReceiving(): void {
+    const now = performance.now()
+    if (now - this.saidReceivingAt < RECEIVING_MS) return
+    this.saidReceivingAt = now
+    this.send({ type: "receiving" })
   }
 
   private send(message: ServerWireMessage): void {

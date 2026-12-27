@@ -43,7 +43,8 @@ nothing of what is in them.
 interface StateSyncLogMessageChannel {
   send(message: Uint8Array): void // may throw or drop the message if the link is down
   onMessage(listener: (message: Uint8Array) => void): () => void
-  // optional (e.g. a getter over `bufferedAmount`): lets the server cap slow clients
+  // optional (e.g. a getter over `bufferedAmount`): lets the server cap slow clients. Its side
+  // needs it if the channel can be slower than the pushes
   readonly unsentBytes?: number
 }
 ```
@@ -51,7 +52,9 @@ interface StateSyncLogMessageChannel {
 ### `new StateSyncLogProtocolClient(options)` and `new StateSyncLogProtocolServer(options)`
 
 The two ends. This example puts the store in one thread and a document in another, joined by a
-`MessageChannel`; a WebRTC data channel or a `SharedWorker` port look the same.
+`MessageChannel`. A `SharedWorker` port looks the same. A WebRTC data channel has to be an ordered
+one, with `"arraybuffer"` as its `binaryType`: the listener is given `new Uint8Array(event.data)`, and
+`unsentBytes` is a getter over its `bufferedAmount`.
 
 ```ts
 import {
@@ -128,17 +131,39 @@ new StateSyncLogProtocolClient({
 `callTimeoutMs` is how long a call to the server (reading, appending, committing...) waits for
 its answer. After that it fails as `"unavailable"`, and the document retries it as after any
 disconnection. It is there for the channel that stays up and loses a message: without it the
-document would wait for that answer for ever.
+document would wait for that answer for ever. A call made while the channel is `"connecting"` has its
+whole time again when `notifyOpen` sends it.
+
+A slow channel is not a reason to fail. Long messages go in pieces of `maxMessageBytes` (16 KB), and
+every message or piece that arrives starts the time again, so an answer may take minutes. The server
+end does the same for a long message of the client: once per second at most, it says that it is
+arriving, so keep `heartbeatMs` and `callTimeoutMs` well above a second. What a channel needs is to
+carry a piece within the shorter of the two: some 1 KB/s with the defaults.
+
+A call whose answer was lost still fails: it gets no more time once the server has had it for
+`callTimeoutMs` with no answer, which the client learns from its pings (only the answer to a call
+made less than `callTimeoutMs` after it still gives it some). The answers to the pings give it time too,
+so with the defaults it fails in 70 to 90 seconds, and later if the round trip takes seconds or
+`heartbeatMs` is longer. This asks three things of your channel:
+
+- **It keeps the order of the messages**, in each direction.
+- **It has `unsentBytes` on the side of the server** if it can be slower than the pushes. Without it
+  the server cannot hold them back, the answers to the pings wait behind more and more of them, and
+  such a call may never fail.
+- **It carries messages both ways, or is closed.** With the pushes arriving and every ping lost, such
+  a call never fails either.
 
 `onUnresponsive` is for the channel that dies without telling anybody. With it, the client
 sends a ping when nothing has come from the server for `heartbeatMs`, and calls it when
-nothing comes for as long again. The server end answers the pings by itself. A channel that
+nothing comes for as long again. It has to call `notifyClose`: while the channel counts as open, it
+may be called again. The server end answers the pings by itself. A channel that
 cannot die in silence (a `MessagePort`, a `SharedWorker`) does not need it.
 
-While a document listens, the client pings at every beat, with or without `onUnresponsive`:
-the answer says how many pushes the server end has sent, and a client that has counted
+While a document listens or a call waits, the client pings at every beat, with or without
+`onUnresponsive`. The answer says how many pushes the server end has sent, and a client that has counted
 another number sends a `"behind"` to every document. That is what finds a push lost on a
-channel that stays up. `heartbeatMs: 0` turns both off.
+channel that stays up. `heartbeatMs: 0` turns all of this off, and then only the answer to another
+call gives more time to the ones that wait.
 
 ### A subscription the server has no room for
 

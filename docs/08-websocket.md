@@ -56,7 +56,10 @@ new StateSyncLogWebSocketClient({
   // a function is called on every attempt: the place to put a fresh token
   url: async () => `wss://example.com/sync?token=${await getToken()}`,
   retry: backoff(), // the wait before the next attempt to connect. This is the default
-  // a call to the server with no answer after this long fails as "unavailable", and the document retries it
+  // a call to the server with no answer after this long fails as "unavailable", and the document retries it.
+  // While something arrives the time starts again, until the server has had the call for this long.
+  // The answers to the pings count: with the defaults, a call whose answer was lost fails in 70 to 90 s.
+  // It also starts again when the first socket opens, for a call made before
   callTimeoutMs: 30_000,
   // a socket that carries nothing for this long is pinged, and replaced if it stays silent as long again. 0: never
   heartbeatMs: 20_000,
@@ -74,6 +77,12 @@ does would fail. So the client watches the socket: every `heartbeatMs` it sends 
 when a whole beat goes by after a ping with nothing from the server it closes the socket
 and connects again, as after any disconnection. A dead socket is found between one and two
 times `heartbeatMs` after it died.
+
+A slow connection is not a dead one. Long messages travel in pieces of 16 KB, and every piece that
+arrives, in either direction, gives more time to what is waiting: a large document loads, and a
+large change is saved, over a connection of 1 or 2 KB/s, if slowly. With `heartbeatMs: 0` only the
+answer to another call gives more time, so a call that takes longer than `callTimeoutMs` to arrive
+fails.
 
 The answer to a ping also says how many pushes the server has sent on that socket. A client
 that has counted another number lost one, and tells its documents to catch up: a push that is

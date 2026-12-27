@@ -32,17 +32,20 @@ export type StateSyncLogProtocolClientOptions = {
   initialState?: "open" | "connecting" | "closed"
   /**
    * A call to the server (reading, appending, committing...) with no answer after this long fails
-   * with "unavailable", and the document retries it. Default 30_000.
+   * with "unavailable", and the document retries it. While something arrives, a piece of a long
+   * message included, the time starts again, until the server has had the call for this long
+   * without answering. One made while "connecting" starts again when it is sent. Default 30_000.
    */
   callTimeoutMs?: number
   /**
    * Called when the channel is open and has stopped carrying messages: nothing came from the
-   * server for `heartbeatMs`, a ping was sent, and nothing came for as long again.
+   * server for `heartbeatMs`, a ping was sent, and nothing came for as long again. It has to call
+   * `notifyClose`: while the channel counts as open, it may be called again.
    */
   onUnresponsive?: () => void
   /**
-   * How often the channel is looked at. Default 20_000. 0 turns both heartbeat and push-count
-   * checking off.
+   * How often the channel is looked at. Default 20_000. 0 turns off the heartbeat and the check of
+   * the push count, and then only the answer to another call gives more time to a call.
    */
   heartbeatMs?: number
   /**
@@ -55,7 +58,18 @@ export type StateSyncLogProtocolClientOptions = {
 type PendingCall = {
   resolve(value: unknown): void
   reject(error: StateSyncLogError): void
+  /** Of `performance.now()`: when it was made, or sent if it waited for the channel to open. */
+  madeAt: number
   timer: ReturnType<typeof setTimeout>
+  /** What `timer` does: fails the call. */
+  expire(): void
+  /** When a ping sent after it was first answered: the server has it since then at the latest. */
+  readBy?: number
+  /**
+   * The server has had it for `callTimeoutMs` with no answer on its way: a ping sent that long
+   * after `readBy` was answered, and the messages do not pass one another in the channel.
+   */
+  overtaken?: boolean
   /** Set while the call waits for the channel to open. */
   unsent?: Uint8Array
   /** What an append carries: the server does not send it back. */
@@ -201,16 +215,21 @@ export class StateSyncLogProtocolClient {
     // whatever it is: the channel carries messages
     this.beat = "heard"
     const bytes = this.joiner.take(received)
+    // The answers may be behind it. Only with the heartbeat: without its pings, a call whose
+    // answer was lost would get time for ever. And not for a piece that is dropped
+    if (this.heartbeat !== undefined && (bytes !== undefined || this.joiner.joining)) {
+      this.giveTime((call) => !call.overtaken)
+    }
     if (bytes === undefined) return false
     const message = decodeMessage(bytes)
     switch (message?.type) {
       case "result": {
-        const call = this.settle(message.id)
+        const call = this.answered(message.id)
         call?.resolve(message.value)
         return true
       }
       case "error": {
-        const call = this.settle(message.id)
+        const call = this.answered(message.id)
         call?.reject(
           new StateSyncLogError(message.code, message.message, {
             requiredVersion: message.requiredVersion,
@@ -222,11 +241,9 @@ export class StateSyncLogProtocolClient {
       }
       case "pong":
         // one of another protocol only says that the channel works
-        if (
-          this.heartbeatMs > 0 &&
-          "pushCount" in message &&
-          message.pushCount !== this.pushCount
-        ) {
+        if (!("pushCount" in message)) break
+        if (message.at !== undefined) this.overtake(message.at)
+        if (this.heartbeatMs > 0 && message.pushCount !== this.pushCount) {
           // a push was lost on the way: every document reads, and the count starts again
           this.pushCount = message.pushCount
           this.emitToAll({ kind: "behind" })
@@ -352,15 +369,21 @@ export class StateSyncLogProtocolClient {
     if (this.joins.size > 0) this.ping()
     if (this.state !== "open") return
     this.startLifeSignal()
+    // the documents whose read goes now: it comes after their subscribe, so they missed nothing
+    const reading = new Set<string>()
     for (const [id, pendingCall] of [...this.pending]) {
       if (this.state !== "open") return
       if (this.pending.get(id) !== pendingCall) continue
       const message = pendingCall.unsent
       if (message === undefined) continue
       pendingCall.unsent = undefined
+      pendingCall.madeAt = performance.now()
+      this.restartTimer(pendingCall)
       this.sendCall(id, message)
+      // unless the channel did not take it
+      if (pendingCall.syncOf !== undefined && this.pending.has(id)) reading.add(pendingCall.syncOf)
     }
-    if (this.state === "open") this.emitToAll({ kind: "behind" })
+    if (this.state === "open") this.emitToAll({ kind: "behind" }, reading)
   }
 
   /** The application calls this when its channel goes down. */
@@ -400,23 +423,22 @@ export class StateSyncLogProtocolClient {
     this.leftSincePing = false
     const joins: string[] = []
     for (const { docId, sessionId } of this.joins.values()) joins.push(docId, sessionId)
-    this.sendQuietly({ type: "ping", joins })
+    this.sendQuietly({ type: "ping", joins, at: performance.now() })
   }
 
-  /** The beat pings whatever it heard: it has subscriptions or sessions, or a leave to repeat. */
-  private beatPings(): boolean {
+  /** The beat pings whatever it heard, and expects a pong: subscriptions, sessions, or a leave. */
+  private keepsAlive(): boolean {
     return this.listenersByDoc.size > 0 || this.joins.size > 0 || this.leftSincePing
   }
 
   /** Whether the beat has nothing to do: no ping to send and no `onUnresponsive` to call. */
   private beatIdle(): boolean {
-    return this.onUnresponsive === undefined && !this.beatPings()
+    return this.onUnresponsive === undefined && !this.keepsAlive() && this.pending.size === 0
   }
 
+  /** Unless it is on already, is off by the options, or would have nothing to do. */
   private startHeartbeat(): void {
-    this.stopHeartbeat()
-    if (!(this.heartbeatMs > 0)) return
-    if (this.beatIdle()) return
+    if (this.heartbeat !== undefined || !(this.heartbeatMs > 0) || this.beatIdle()) return
     this.beat = "quiet"
     this.heartbeat = setInterval(() => {
       if (this.beat === "pinged" && this.onUnresponsive !== undefined) {
@@ -425,9 +447,11 @@ export class StateSyncLogProtocolClient {
         return
       }
       const quiet = this.beat !== "heard"
-      const ping = this.beatPings() || (quiet && this.onUnresponsive !== undefined)
-      this.beat = ping ? "pinged" : "quiet"
-      if (ping) this.ping()
+      const looks = this.keepsAlive() || (quiet && this.onUnresponsive !== undefined)
+      this.beat = looks ? "pinged" : "quiet"
+      // The pong also tells which calls lost their answers. A ping only for that does not make the
+      // silence that follows it a dead channel sooner
+      if (looks || this.pending.size > 0) this.ping()
       // after the last session left, one ping more: it repairs a leave that was lost
       if (this.beatIdle()) this.stopHeartbeat()
     }, this.heartbeatMs)
@@ -480,7 +504,7 @@ export class StateSyncLogProtocolClient {
     this.joins.set(join.key, join)
     if (this.state === "open") {
       this.sendJoin(join)
-      if (this.heartbeat === undefined) this.startHeartbeat()
+      this.startHeartbeat()
       this.startLifeSignal()
     }
     if (replaced !== undefined) callLogging(replaced.listener, { kind: "replaced" })
@@ -509,8 +533,10 @@ export class StateSyncLogProtocolClient {
     }
   }
 
-  private emitToAll(push: StateSyncLogPush): void {
-    for (const docId of [...this.listenersByDoc.keys()]) this.emit(docId, push)
+  private emitToAll(push: StateSyncLogPush, except?: ReadonlySet<string>): void {
+    for (const docId of [...this.listenersByDoc.keys()]) {
+      if (!except?.has(docId)) this.emit(docId, push)
+    }
   }
 
   /**
@@ -550,12 +576,48 @@ export class StateSyncLogProtocolClient {
     }
   }
 
+  /**
+   * Settles a call that was answered. The answers share the link, and may come in another order
+   * than the calls, so the time of the others starts now, also of the overtaken ones and with no
+   * heartbeat. Not of the ones made a whole `callTimeoutMs` or more before it: the answer of one of
+   * those may be lost, and calls that keep being made would put off noticing it for ever.
+   */
+  private answered(id: number): PendingCall | undefined {
+    const answered = this.settle(id)
+    if (answered === undefined) return undefined
+    this.giveTime((call) => answered.madeAt - call.madeAt < this.timeoutMs)
+    return answered
+  }
+
+  /** Starts again the time of the calls that `which` picks. */
+  private giveTime(which: (call: PendingCall) => boolean): void {
+    for (const call of this.pending.values()) {
+      if (which(call)) this.restartTimer(call)
+    }
+  }
+
+  private restartTimer(call: PendingCall): void {
+    clearTimeout(call.timer)
+    call.timer = setTimeout(call.expire, this.timeoutMs)
+  }
+
+  /** The ping sent at `sentAt` was answered. */
+  private overtake(sentAt: number): void {
+    for (const call of this.pending.values()) {
+      if (call.readBy !== undefined) {
+        if (sentAt - call.readBy >= this.timeoutMs) call.overtaken = true
+      } else if (sentAt > call.madeAt) {
+        call.readBy = performance.now()
+      }
+    }
+  }
+
   private settle(id: number): PendingCall | undefined {
     const call = this.pending.get(id)
     if (!call) return undefined
     this.pending.delete(id)
-    call.unsent = undefined
     clearTimeout(call.timer)
+    if (this.beatIdle()) this.stopHeartbeat()
     return call
   }
 
@@ -588,20 +650,26 @@ export class StateSyncLogProtocolClient {
     }
 
     return new Promise<Result>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const expire = () => {
         this.settle(id)?.reject(new StateSyncLogError("unavailable", `${method} timed out`))
-      }, this.timeoutMs)
+      }
       const pendingCall: PendingCall = {
         resolve: resolve as (value: unknown) => void,
         reject,
-        timer,
+        madeAt: performance.now(),
+        timer: setTimeout(expire, this.timeoutMs),
+        expire,
         ...(append ? { append } : null),
         ...(method === "sync" ? { syncOf: docId } : null),
       }
       this.pending.set(id, pendingCall)
 
-      if (this.state === "open") this.sendCall(id, message)
-      else pendingCall.unsent = message
+      if (this.state === "open") {
+        this.startHeartbeat()
+        this.sendCall(id, message)
+      } else {
+        pendingCall.unsent = message
+      }
     })
   }
 
@@ -613,7 +681,7 @@ export class StateSyncLogProtocolClient {
       this.listenersByDoc.set(docId, listeners)
       if (this.state === "open") {
         this.sendSubscribe(docId)
-        if (this.heartbeat === undefined) this.startHeartbeat()
+        this.startHeartbeat()
       }
     }
     const ownListeners = listeners

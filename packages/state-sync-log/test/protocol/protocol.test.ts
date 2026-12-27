@@ -815,6 +815,57 @@ describe("protocol link state", () => {
     expect(await Promise.all(calls)).toEqual([undefined, [bytes(1)]])
   })
 
+  it("does not tell a document whose read waited that it is behind", async () => {
+    const { connection, clientLink, pushes, storeDoc } = await setup({
+      initialState: "connecting",
+    })
+    const other: StateSyncLogPush[] = []
+    clientLink.createConnection("other").subscribe((push) => other.push(push))
+    const read = headOf(connection)
+    clientLink.notifyOpen()
+    expect((await read).headVersion).toBe(1)
+    expect(pushes).toEqual([])
+    expect(other).toEqual([{ kind: "behind" }])
+
+    // and it hears what is written since
+    await storeDoc.createConnection().append(await appendArgs(storeDoc, [bytes(1)]))
+    await flush()
+    expect(pushes.map((push) => push.kind)).toEqual(["entries"])
+  })
+
+  it("tells a document whose waiting read could not be sent that it is behind", async () => {
+    const { connection, clientLink, link, pushes } = await setup({ initialState: "connecting" })
+    const { client: channel } = link
+    const send = channel.send.bind(channel)
+    channel.send = (message) => {
+      if (decodeMessage(message)?.type === "request") throw new Error("not now")
+      send(message)
+    }
+    const read = codeOf(headOf(connection))
+    clientLink.notifyOpen()
+    expect(pushes).toEqual([{ kind: "behind" }])
+    expect(await read).toBe("unavailable")
+  })
+
+  it("gives a call that waited its whole time once it is sent", async () => {
+    vi.useFakeTimers()
+    const { connection, clientLink, link } = await setup({
+      initialState: "connecting",
+      callTimeoutMs: 1000,
+    })
+    link.up = false
+    let code: string | undefined
+    void codeOf(connection.getBlobs(["a"])).then((result) => {
+      code = result
+    })
+    await vi.advanceTimersByTimeAsync(990)
+    clientLink.notifyOpen()
+    await vi.advanceTimersByTimeAsync(999)
+    expect(code).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(code).toBe("unavailable")
+  })
+
   it("fails the calls made while connecting when the link closes instead", async () => {
     const { connection, clientLink, link, pushes } = await setup({ initialState: "connecting" })
     const call = headOf(connection)
